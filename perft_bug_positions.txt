@@ -1,0 +1,19 @@
+# Bug-hunting positions for the move generator (depth 1-4).
+# Format: name | FEN | depth:leaf-count ...   (run with: ./perft -F perft_bug_positions.txt -d 4)
+#
+# Each position targets a rule that is easy to get wrong:
+#   - en passant that would expose the king along a rank (horizontal pin)
+#   - promotions, including promotion-captures and double promotion choices
+#   - castling with one or both rights, rook captured or attacked, king in check paths
+#   - castling with bishops and a queen bearing on the kings and rooks
+#   - a king hemmed in by an enemy bishop and rook, with no castling right
+#
+# Every count shown was matched by a separate, deliberately simple generator
+# (mailbox board, pseudo-legal moves filtered by a king-attack test).
+#
+ep-rank-pin | 3k4/3p4/8/K1P4r/8/8/8/8 b - - 0 1 | 1:18 2:92 3:1670 4:10138
+promo-mix | n1n5/PPPk4/8/8/8/8/4Kppp/5N1N w - - 0 1 | 1:24 2:496 3:9483 4:182838
+castle-both-sides | r3k2r/8/8/8/8/8/8/R3K2R b KQkq - 0 1 | 1:26 2:568 3:13744 4:314346
+castle-one-right | 4k3/8/8/8/8/8/8/4K2R w K - 0 1 | 1:15 2:66 3:1197 4:7059
+castle-with-bishops | r3k2r/1b4bq/8/8/8/8/7B/R3K2R w KQkq - 0 1 | 1:26 2:1141 3:27826 4:1274206
+bishop-rook-attacks | 4k3/8/8/8/2b5/8/3r4/4K2R w - - 0 1 | 1:10 2:255 3:3340 4:74058
