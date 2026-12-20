@@ -65,7 +65,7 @@ else
 ARCH    :=
 endif
 
-OPT     ?= -O3 -flto $(NO_PLT) -funroll-loops -fomit-frame-pointer -DNDEBUG $(ARCH)
+OPT     ?= -O3 -flto $(NO_PLT) -fomit-frame-pointer -DNDEBUG $(ARCH)
 
 CXXFLAGS += $(STD) $(WARN) $(OPT) $(PTHREAD)
 LDFLAGS  += $(OPT) $(PTHREAD) $(STATIC)

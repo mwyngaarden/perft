@@ -298,8 +298,6 @@ void fill_pext(std::array<Magic, 64>& mg, std::span<u64> table, const Dirs& dirs
     for (int sq = 0; sq < 64; sq++) {
         const u64 mask = relevant_mask(sq, dirs);
         mg[sq].mask = mask;
-        mg[sq].magic = 0;                       // unused by PEXT
-        mg[sq].shift = 0;                       // unused by PEXT
         mg[sq].attacks = table.data() + used;
         u64 occ = 0;
         do {                                    // every subset of the mask

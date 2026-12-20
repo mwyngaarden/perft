@@ -95,29 +95,46 @@ void hash_free() {
 
 namespace {
 
-// Legal replies after move m, counted without make/unmake. Only the bitboards,
-// king square, castling rights, ep square and side that count_legal reads are
-// touched, and all of them are restored. Returns -1 for moves that need the
-// full make: promotions, castling and en passant. Flattened, so the leaf count
-// is inlined here and works on the toggled bitboards without a call; that
-// measured about 4% faster over the --bench suite.
+// Legal replies after move m, counted without full make/unmake (no mailbox
+// writes and no Zobrist hashing). Handles every legal move including castling,
+// promotions and en passant. Flattened so count_legal_t is inlined here.
 template <int Us>
-[[gnu::flatten]] std::int64_t count_after_quick(Pos& p, Move m) {
+[[gnu::flatten]] u64 count_after_quick(Pos& p, Move m) {
     constexpr int side = Us, opp = Us ^ 1;
     const int from = from_sq(m), to = to_sq(m);
     const int pc = p.board[from], type = piece_type(pc), cap = p.board[to];
     const int dist = std::abs(to - from);
-
-    if (type == PAWN) {
-        if (rank_of(to) == (side == WHITE ? 7 : 0) || to == p.ep) return -1;
-    } else if (type == KING && dist == 2) {
-        return -1;                                      // castling
-    }
-
     const u64 bf = bit(from), bt = bit(to);
     const int old_castle = p.castle, old_ep = p.ep, old_ksq = p.ksq[side];
 
-    p.pieces[side][type] ^= bf | bt;
+    int dst_type = type;
+    int ep_cs = -1;
+    int rf = -1, rt = -1;
+
+    if (type == PAWN) {
+        if (rank_of(to) == (side == WHITE ? 7 : 0)) [[unlikely]] {
+            dst_type = promo_index(m) + KNIGHT;
+        } else if (to == old_ep && cap == EMPTY && file_of(from) != file_of(to)) [[unlikely]] {
+            ep_cs = to + (side == WHITE ? -8 : 8);
+            const u64 bcs = bit(ep_cs);
+            p.pieces[opp][PAWN] ^= bcs;
+            p.occ[opp] ^= bcs;
+            p.all ^= bcs;
+        }
+    } else if (type == KING) {
+        p.ksq[side] = to;
+        if (dist == 2) [[unlikely]] {
+            rf = (to > from) ? from + 3 : from - 4;
+            rt = (to > from) ? from + 1 : from - 1;
+            const u64 rfb = bit(rf) | bit(rt);
+            p.pieces[side][ROOK] ^= rfb;
+            p.occ[side] ^= rfb;
+            p.all ^= rfb;
+        }
+    }
+
+    p.pieces[side][type] ^= bf;
+    p.pieces[side][dst_type] ^= bt;
     p.occ[side] ^= bf | bt;
     p.all ^= bf;
     if (cap) {
@@ -126,21 +143,21 @@ template <int Us>
     } else {
         p.all ^= bt;
     }
-    if (type == KING) p.ksq[side] = to;
     p.castle = old_castle & castle_mask[from] & castle_mask[to];
     p.ep = NO_EP;
     if (type == PAWN && dist == 16 && (pawn_att[side][(from + to) >> 1] & p.pieces[opp][PAWN]))
         p.ep = (from + to) >> 1;
     p.side = opp;
 
-    const std::int64_t nodes = count_legal_t<opp>(p);
+    const u64 nodes = static_cast<u64>(count_legal_t<opp>(p));
 
     // Undo: every change above is an XOR toggle or a saved scalar.
     p.side = side;
     p.ep = old_ep;
     p.castle = old_castle;
     p.ksq[side] = old_ksq;
-    p.pieces[side][type] ^= bf | bt;
+    p.pieces[side][dst_type] ^= bt;
+    p.pieces[side][type] ^= bf;
     p.occ[side] ^= bf | bt;
     p.all ^= bf;
     if (cap) {
@@ -148,6 +165,17 @@ template <int Us>
         p.occ[opp] ^= bt;
     } else {
         p.all ^= bt;
+    }
+    if (rf >= 0) [[unlikely]] {
+        const u64 rfb = bit(rf) | bit(rt);
+        p.pieces[side][ROOK] ^= rfb;
+        p.occ[side] ^= rfb;
+        p.all ^= rfb;
+    } else if (ep_cs >= 0) [[unlikely]] {
+        const u64 bcs = bit(ep_cs);
+        p.pieces[opp][PAWN] ^= bcs;
+        p.occ[opp] ^= bcs;
+        p.all ^= bcs;
     }
     return nodes;
 }
@@ -199,193 +227,334 @@ template <int Us>
 // check or pin, is settled by recounting just the king's moves (settle_king).
 
 template <int Us>
-[[gnu::always_inline]] inline void null_info(Pos& p, NullInfo& ni) {
+[[gnu::always_inline]] inline void null_info(const Pos& p, NullInfo& ni) {
     constexpr int side = Us, opp = Us ^ 1;
-    const u64 occ = p.all;
+    const u64 occ = p.all, ours = p.occ[side], theirs = p.occ[opp];
+    const auto& my = p.pieces[side];
     const auto& en = p.pieces[opp];
     const int K = p.ksq[opp];
+    const u64 occ_nk = occ ^ bit(K);
+    const u64 myBQ = my[BISHOP] | my[QUEEN], myRQ = my[ROOK] | my[QUEEN];
 
-    // Opponent's reply count with us passing.
-    const int old_ep = p.ep;
-    p.side = opp;
-    p.ep = NO_EP;
-    ni.count = static_cast<u64>(count_legal_t<opp>(p));
-    p.side = side;
-    p.ep = old_ep;
-
-    // Enemy pieces pinned by our sliders.
-    const auto& my = p.pieces[side];
+    // Enemy pieces pinned by our sliders (opp cannot be in check on a legal board).
     u64 epinned = 0;
-    const u64 snipers = ((my[BISHOP] | my[QUEEN]) & bishop_ray[K]) | ((my[ROOK] | my[QUEEN]) & rook_ray[K]);
-    for (u64 sn = snipers; sn; sn &= sn - 1) {
+    for (u64 sn = (myBQ & bishop_ray[K]) | (myRQ & rook_ray[K]); sn; sn &= sn - 1) {
         const u64 btw = between[K][std::countr_zero(sn)] & occ;
-        if (btw && !(btw & (btw - 1))) epinned |= btw & p.occ[opp];
+        if (btw && !(btw & (btw - 1))) epinned |= btw & theirs;
     }
 
-    // Enemy slider reach, one entry per ray kind (a queen has two). Each keeps
-    // the move count along that kind, so a change of occupancy on its rays can
-    // be recounted exactly; a pinned slider only moves along its pin line.
-    u64 occ_bad = 0;
+    // King ring: the king square and the neighbours the king could step to or
+    // capture on, plus unblocked castling squares.
+    constexpr int obase = (opp == WHITE) ? 0 : 56;
+    const int orights = p.castle & (opp == WHITE ? (CR_WK | CR_WQ) : (CR_BK | CR_BQ));
+    u64 ring = (king_att[K] & ~theirs) | bit(K);
+    u64 ring_occ = 0;
+    if (orights) {
+        if ((orights & (opp == WHITE ? CR_WK : CR_BK)) && !(theirs & (u64{0x60} << obase)))
+            ring |= u64{0x60} << obase;
+        if ((orights & (opp == WHITE ? CR_WQ : CR_BQ)) && !(theirs & (u64{0x0E} << obase))) {
+            ring |= u64{0x0C} << obase;
+            ring_occ |= u64{0x02} << obase;
+        }
+    }
+    const u64 ring_nk = ring ^ bit(K);
+
+    // Our attacks near the enemy king (with K lifted), tracking >=1 and >=2 attackers.
+    // Skipped completely when ring_nk == 0 (opp king boxed in with no castling path).
+    u64 att1 = 0, att2 = 0, king_safe = 0, ck_mask = 0, cq_mask = 0;
+    int cnt = 0;
+    if (ring_nk) {
+        att1 = king_att[p.ksq[side]];
+        auto add_att = [&](u64 a) {
+            att2 |= att1 & a;
+            att1 |= a;
+        };
+        const u64 my_pw = my[PAWN];
+        if constexpr (side == WHITE) {
+            add_att((my_pw & ~FILE_A_BB) << 7);
+            add_att((my_pw & ~FILE_H_BB) << 9);
+        } else {
+            add_att((my_pw & ~FILE_A_BB) >> 9);
+            add_att((my_pw & ~FILE_H_BB) >> 7);
+        }
+        for (u64 bb = my[KNIGHT] & zone_knight[K]; bb; bb &= bb - 1) add_att(knight_att[std::countr_zero(bb)]);
+        // opp is not in check, so occ_nk == occ for all of our sliders.
+        for (u64 bb = myRQ & zone_rook[K]; bb; bb &= bb - 1) add_att(rook_att(std::countr_zero(bb), occ));
+        for (u64 bb = myBQ & zone_bishop[K]; bb; bb &= bb - 1) add_att(bishop_att(std::countr_zero(bb), occ));
+
+        king_safe = king_att[K] & ~theirs & ~att1;
+        cnt = std::popcount(king_safe);
+        if (orights && K == obase + 4) {
+            if ((orights & (opp == WHITE ? CR_WK : CR_BK)) && !(occ & (u64{0x60} << obase)) &&
+                (en[ROOK] & bit(obase + 7)) && !(att1 & (u64{0x60} << obase))) {
+                cnt++;
+                ck_mask = u64{0x60} << obase;
+            }
+            if ((orights & (opp == WHITE ? CR_WQ : CR_BQ)) && !(occ & (u64{0x0E} << obase)) &&
+                (en[ROOK] & bit(obase)) && !(att1 & (u64{0x0C} << obase))) {
+                cnt++;
+                cq_mask = u64{0x0C} << obase;
+            }
+        }
+    }
+    ni.king_att1 = att1;
+    ni.king_att2 = att2;
+    ni.king_safe = king_safe;
+    ni.castle_k_mask = ck_mask;
+    ni.castle_q_mask = cq_mask;
+    ni.king_base = cnt;
+
+    // Opponent's unpinned knights.
+    const u64 ukn = en[KNIGHT] & ~epinned;
+    ni.knights = ukn;
+    for (u64 bb = ukn; bb; bb &= bb - 1) cnt += std::popcount(knight_att[std::countr_zero(bb)] & ~theirs);
+
+    // Enemy slider reach, one entry per ray kind (a queen has two): bishop rays
+    // [0..nb_rays), rook rays [nb_rays..nrays).
+    u64 bray_sq = 0, rray_sq = 0;
     int nr = 0;
-    auto add_ray = [&](int sq, bool rook) {
-        const u64 att = rook ? rook_att(sq, occ) : bishop_att(sq, occ);
+    for (u64 bb = en[BISHOP] | en[QUEEN]; bb; bb &= bb - 1) {
+        const int sq = std::countr_zero(bb);
+        const u64 att = bishop_att(sq, occ);
         const u64 line = (epinned & bit(sq)) ? line_through[K][sq] : ~u64{0};
-        const u64 mask = ~p.occ[opp] & line;
-        occ_bad |= att;
-        ni.ray[nr++] = {att, mask, line, static_cast<std::uint8_t>(sq), rook,
-                        static_cast<std::uint8_t>(std::popcount(att & mask))};
-    };
-    for (u64 bb = en[BISHOP] | en[QUEEN]; bb; bb &= bb - 1) add_ray(std::countr_zero(bb), false);
-    for (u64 bb = en[ROOK] | en[QUEEN]; bb; bb &= bb - 1) add_ray(std::countr_zero(bb), true);
+        const u64 mask = ~theirs & line;
+        const int c = std::popcount(att & mask);
+        bray_sq |= att;
+        cnt += c;
+        ni.ray[nr++] = {att, mask, line, static_cast<std::uint8_t>(sq), false, static_cast<std::uint8_t>(c)};
+    }
+    ni.nb_rays = nr;
+    for (u64 bb = en[ROOK] | en[QUEEN]; bb; bb &= bb - 1) {
+        const int sq = std::countr_zero(bb);
+        const u64 att = rook_att(sq, occ);
+        const u64 line = (epinned & bit(sq)) ? line_through[K][sq] : ~u64{0};
+        const u64 mask = ~theirs & line;
+        const int c = std::popcount(att & mask);
+        rray_sq |= att;
+        cnt += c;
+        ni.ray[nr++] = {att, mask, line, static_cast<std::uint8_t>(sq), true, static_cast<std::uint8_t>(c)};
+    }
+    const u64 occ_bad = bray_sq | rray_sq;
     ni.nrays = nr;
+    ni.bray_sq = bray_sq;
+    ni.rray_sq = rray_sq;
     ni.ray_sq = occ_bad;
-    ni.their = p.occ[opp];
-    ni.sliders = en[BISHOP] | en[ROOK] | en[QUEEN];
-    ni.knights = en[KNIGHT] & ~epinned;
+    ni.their = theirs;
+    ni.bsliders = en[BISHOP] | en[QUEEN];
+    ni.rsliders = en[ROOK] | en[QUEEN];
 
     // Captures are never settled next to the king (it could take back), on a
     // pinned piece, or on a corner rook that still carries a castling right.
     ni.cap_bad = king_att[K] | epinned;
-    {
-        const int base = (opp == WHITE) ? 0 : 56;
-        if (p.castle & (opp == WHITE ? CR_WK : CR_BK)) ni.cap_bad |= bit(base + 7);
-        if (p.castle & (opp == WHITE ? CR_WQ : CR_BQ)) ni.cap_bad |= bit(base);
+    if (orights) {
+        if (orights & (opp == WHITE ? CR_WK : CR_BK)) ni.cap_bad |= bit(obase + 7);
+        if (orights & (opp == WHITE ? CR_WQ : CR_BQ)) ni.cap_bad |= bit(obase);
     }
 
-    // Squares in front of and diagonally ahead of enemy pawns.
-    auto pawn_squares = [&](u64 pw) {
-        if (opp == WHITE) {
-            const u64 push1 = pw << 8;
-            return push1 | ((push1 & ~occ & (RANK_1_BB << 16)) << 8) |
-                   ((pw & ~FILE_A_BB) << 7) | ((pw & ~FILE_H_BB) << 9);
-        }
-        const u64 push1 = pw >> 8;
-        return push1 | ((push1 & ~occ & (RANK_1_BB << 40)) >> 8) |
-               ((pw & ~FILE_A_BB) >> 9) | ((pw & ~FILE_H_BB) >> 7);
-    };
+    // Opponent's unpinned pawns: moves, arrival info, and dependency squares in one pass.
     const u64 upawns = en[PAWN] & ~epinned;
-    const u64 pin_sq = pawn_squares(en[PAWN] & epinned), free_sq = pawn_squares(upawns);
     ni.upawns = upawns;
+    u64 push1, one, two, pl, pr, last, free_sq;
+    if constexpr (opp == WHITE) {
+        push1 = upawns << 8;
+        one = push1 & ~occ;
+        const u64 push2 = (one & (RANK_1_BB << 16)) << 8;
+        two = push2 & ~occ;
+        pl = (upawns & ~FILE_A_BB) << 7;
+        pr = (upawns & ~FILE_H_BB) << 9;
+        last = RANK_1_BB << 56;
+        free_sq = push1 | push2 | pl | pr;
+        ni.pn = {pl, pr, one, two, two >> 8, last};
+    } else {
+        push1 = upawns >> 8;
+        one = push1 & ~occ;
+        const u64 push2 = (one & (RANK_1_BB << 40)) >> 8;
+        two = push2 & ~occ;
+        pl = (upawns & ~FILE_A_BB) >> 9;
+        pr = (upawns & ~FILE_H_BB) >> 7;
+        last = RANK_1_BB;
+        free_sq = push1 | push2 | pl | pr;
+        ni.pn = {pl, pr, one, two, two << 8, last};
+    }
     ni.pawn_sq = free_sq;
-    ni.pawn_base = pawn_moves(upawns, occ, p.occ[side], opp);
+    const u64 cl = pl & ours, cr = pr & ours;
+    int pb = std::popcount(one | two) + std::popcount(cl) + std::popcount(cr);
+    if ((one | cl | cr) & last) [[unlikely]]
+        pb += 3 * (std::popcount(one & last) + std::popcount(cl & last) + std::popcount(cr & last));
+    ni.pawn_base = pb;
+    cnt += pb;
 
-    // King ring: the king square and the neighbours the king could step to or
-    // capture on. A neighbour holding one of its own pieces is left out: a
-    // quiet move of ours can neither enter nor leave it, and whether we attack
-    // it does not matter. With a castling right whose path holds none of its
-    // own pieces (those would block castling whatever we play), add the squares
-    // the king crosses, and for queenside b1/b8, which only has to be empty.
-    u64 ring = (king_att[K] & ~p.occ[opp]) | bit(K);
-    u64 ring_occ = 0;
-    {
-        const int base = (opp == WHITE) ? 0 : 56;
-        const u64 own = p.occ[opp];
-        if ((p.castle & (opp == WHITE ? CR_WK : CR_BK)) && !(own & (u64{0x60} << base)))
-            ring |= u64{0x60} << base;
-        if ((p.castle & (opp == WHITE ? CR_WQ : CR_BQ)) && !(own & (u64{0x0E} << base))) {
-            ring |= u64{0x0C} << base;
-            ring_occ |= u64{0x02} << base;
+    // Opponent's pinned pawns (rare).
+    u64 pin_sq = 0;
+    if (const u64 ppw = en[PAWN] & epinned) [[unlikely]] {
+        if constexpr (opp == WHITE) {
+            const u64 p1 = ppw << 8;
+            pin_sq = p1 | ((p1 & ~occ & (RANK_1_BB << 16)) << 8) | ((ppw & ~FILE_A_BB) << 7) | ((ppw & ~FILE_H_BB) << 9);
+        } else {
+            const u64 p1 = ppw >> 8;
+            pin_sq = p1 | ((p1 & ~occ & (RANK_1_BB << 40)) >> 8) | ((ppw & ~FILE_A_BB) >> 9) | ((ppw & ~FILE_H_BB) >> 7);
+        }
+        constexpr int fwd = (opp == WHITE) ? 8 : -8;
+        constexpr int srank = (opp == WHITE) ? 1 : 6;
+        for (u64 bb = ppw; bb; bb &= bb - 1) {
+            const int from = std::countr_zero(bb);
+            const u64 line = line_through[K][from];
+            const int to1 = from + fwd;
+            if (line & bit(to1)) {
+                if (!(occ & bit(to1))) {
+                    cnt++;
+                    if (rank_of(from) == srank && !(occ & bit(to1 + fwd))) cnt++;
+                }
+            } else {
+                const u64 caps = pawn_att[opp][from] & ours & line;
+                if (caps) cnt += (caps & last) ? 4 : 1;
+            }
         }
     }
+    ni.count = static_cast<u64>(cnt);
 
-    // Our sliders' lines onto the ring. A slider's own reach counts only for
-    // its type; the squares between any of our sliders and a ring square it is
-    // aligned with count for every piece (blocking or discovering).
-    u64 blines = 0, rlines = 0, kn = 0, kg = 0, pa = 0;
-    for (u64 r = ring; r; r &= r - 1) {
-        const int sq = std::countr_zero(r);
-        blines |= bishop_att(sq, occ);
-        rlines |= rook_att(sq, occ);
-        kn |= knight_att[sq];
-        kg |= king_att[sq];
-        pa |= pawn_att[opp][sq];   // squares from which our pawns attack sq
+    // Set-wise pawn, king and knight dilations of ring (squares with >=2 attackers
+    // cannot flip state on a single non-blocking move); slider rays only when needed.
+    const u64 ring_soft = (ring_nk & ~att2) | bit(K);
+    const u64 pa = (opp == WHITE) ? (((ring_soft & ~FILE_A_BB) << 7) | ((ring_soft & ~FILE_H_BB) << 9))
+                                  : (((ring_soft & ~FILE_A_BB) >> 9) | ((ring_soft & ~FILE_H_BB) >> 7));
+    u64 kg = ring_soft | ((ring_soft & ~FILE_A_BB) >> 1) | ((ring_soft & ~FILE_H_BB) << 1);
+    kg |= (kg << 8) | (kg >> 8);
+    u64 kn = 0;
+    if (my[KNIGHT]) {
+        const u64 l1 = (ring_soft >> 1) & ~FILE_H_BB;
+        const u64 l2 = (ring_soft >> 2) & ~(FILE_H_BB | (FILE_H_BB >> 1));
+        const u64 r1_s = (ring_soft << 1) & ~FILE_A_BB;
+        const u64 r2_s = (ring_soft << 2) & ~(FILE_A_BB | (FILE_A_BB << 1));
+        const u64 h1 = l1 | r1_s, h2 = l2 | r2_s;
+        kn = (h1 << 16) | (h1 >> 16) | (h2 << 8) | (h2 >> 8);
     }
-    // One x-ray level through enemy pieces from the king: pins made or broken.
-    const u64 b1 = bishop_att(K, occ), r1 = rook_att(K, occ);
-    ni.kb = b1 | bishop_att(K, occ ^ (b1 & p.occ[opp]));
-    ni.kr = r1 | rook_att(K, occ ^ (r1 & p.occ[opp]));
-    blines |= ni.kb;
-    rlines |= ni.kr;
 
-    // Squares between one of our sliders and a ring square r it is aligned
-    // with, where a quiet move can change whether it attacks r (the king
-    // lifted, as for king steps) or pins a piece to the king:
-    //   - an open line: any square on it (a block);
-    //   - one blocker of ours: that square (a discovery);
-    //   - r = K with one enemy blocker (a pin): any square (a second blocker);
-    //   - r = K with one blocker of each side: ours (a pin is made).
-    // Other lines stay closed whatever one quiet move does.
-    u64 block = 0;
-    const u64 occ_nk = occ ^ bit(K), ours = p.occ[side];
+    u64 blines = 0, rlines = 0;
+    ni.b1 = 0;
+    ni.r1 = 0;
+    ni.kb = 0;
+    ni.kr = 0;
+    ni.epinned = epinned;
+    const u64 ring_nk_live = ring_nk & ~att2;
+    if (myBQ) {
+        const u64 b1 = bishop_att(K, occ);
+        const u64 bx = b1 & theirs;
+        ni.b1 = b1;
+        ni.kb = bx ? (b1 | bishop_att(K, occ ^ bx)) : b1;
+        blines = ni.kb;
+        u64 rb = ring_nk_live;
+        if (!my[QUEEN]) {
+            constexpr u64 DARK_SQ = 0xAA55AA55AA55AA55ULL;
+            if (!(my[BISHOP] & DARK_SQ)) rb &= ~DARK_SQ;
+            else if (!(my[BISHOP] & ~DARK_SQ)) rb &= DARK_SQ;
+        }
+        for (u64 r = rb; r; r &= r - 1) blines |= bishop_att(std::countr_zero(r), occ);
+    }
+    if (myRQ) {
+        const u64 r1 = rook_att(K, occ);
+        const u64 rx = r1 & theirs;
+        ni.r1 = r1;
+        ni.kr = rx ? (r1 | rook_att(K, occ ^ rx)) : r1;
+        rlines = ni.kr;
+        for (u64 r = ring_nk_live; r; r &= r - 1) rlines |= rook_att(std::countr_zero(r), occ);
+    }
+
+    // Squares between one of our sliders and a ring square r it is aligned with:
+    // split into kblock (r == K: checks/pins) and rblock (r != K: king-ring only).
+    u64 kblock = 0, rblock = 0;
     auto add_block = [&](int x, u64 rs) {
         for (; rs; rs &= rs - 1) {
             const int r = std::countr_zero(rs);
             const u64 btw = between[x][r];
             const u64 b = btw & occ_nk;
-            if (!b) {
-                block |= btw;
-            } else if (!(b & (b - 1))) {
-                block |= (r == K && !(b & ours)) ? btw : (b & ours);
-            } else if (r == K && std::popcount(b) == 2 && (b & ours) && (b & p.occ[opp])) {
-                block |= b & ours;
+            if (r == K) {
+                if (!b) {
+                    kblock |= btw;
+                } else if (!(b & (b - 1))) {
+                    kblock |= !(b & ours) ? btw : (b & ours);
+                } else if (std::popcount(b) == 2 && (b & ours) && (b & theirs)) {
+                    kblock |= b & ours;
+                }
+            } else {
+                if (!b) {
+                    rblock |= btw;
+                } else if (!(b & (b - 1)) && (b & ours)) {
+                    if (!(att2 & bit(r))) rblock |= b;
+                }
             }
         }
     };
-    for (u64 bb = my[BISHOP] | my[QUEEN]; bb; bb &= bb - 1) {
+    for (u64 bb = myBQ; bb; bb &= bb - 1) {
         const int x = std::countr_zero(bb);
-        add_block(x, ring & bishop_ray[x]);
+        if (const u64 rs = ring & bishop_ray[x]) add_block(x, rs);
     }
-    for (u64 bb = my[ROOK] | my[QUEEN]; bb; bb &= bb - 1) {
+    for (u64 bb = myRQ; bb; bb &= bb - 1) {
         const int x = std::countr_zero(bb);
-        add_block(x, ring & rook_ray[x]);
+        if (const u64 rs = ring & rook_ray[x]) add_block(x, rs);
     }
 
     ni.pin_sq = pin_sq;
     ni.ring = ring;
+    ni.ring_occ = ring_occ;
+    ni.kblock = kblock;
+    ni.rblock = rblock;
 
-    const u64 common = ring | ring_occ | block | pin_sq;
+    const u64 common = ring | ring_occ | kblock | rblock | pin_sq;
     ni.soft[PAWN] = common | pa;
     ni.soft[KNIGHT] = common | kn;
     ni.soft[BISHOP] = common | blines;
     ni.soft[ROOK] = common | rlines;
     ni.soft[QUEEN] = common | blines | rlines;
     ni.soft[KING] = common | kg;
-    for (int t = PAWN; t <= KING; t++) ni.bad[t] = ni.soft[t] | free_sq | occ_bad;
+    const u64 mob = free_sq | occ_bad;
+    for (int t = PAWN; t <= KING; t++) ni.bad[t] = ni.soft[t] | mob;
 }
 
 
 // Depth 2, Us to move: children are leaves. Settled moves share one null-move
 // count, adjusted by their deltas; the rest are counted directly where possible.
 template <int Us>
-u64 perft2(Pos& p, bool hashing) {
+u64 perft2(Pos& p) {
+    constexpr int opp = Us ^ 1;
     std::array<Move, 256> mv;
-    Undo u;
     u64 nodes = 0;
     int n;
-    if (!in_check(p, Us)) {
+
+    // Single pass for both in-check detection and our pinned pieces.
+    const int myK = p.ksq[Us];
+    const auto& en = p.pieces[opp];
+    const u64 occ = p.all, ours = p.occ[Us];
+    u64 chk = (pawn_att[Us][myK] & en[PAWN]) | (knight_att[myK] & en[KNIGHT]);
+    u64 pinned = 0;
+    if (!chk) {
+        const u64 snipers = ((en[ROOK] | en[QUEEN]) & rook_ray[myK]) |
+                            ((en[BISHOP] | en[QUEEN]) & bishop_ray[myK]);
+        for (u64 sn = snipers; sn; sn &= sn - 1) {
+            const u64 btw = between[myK][std::countr_zero(sn)] & occ;
+            if (!btw) {
+                chk = 1;
+                break;
+            }
+            if (!(btw & (btw - 1))) pinned |= btw & ours;
+        }
+    }
+
+    if (!chk) {
         NullInfo ni;
         null_info<Us>(p, ni);
         u64 quiet = 0;
         std::int64_t delta = 0;
-        n = gen_legal_null<Us>(p, mv.data(), ni, quiet, delta);
+        n = gen_legal_null<Us>(p, mv.data(), ni, pinned, quiet, delta);
         nodes = static_cast<u64>(static_cast<std::int64_t>(quiet * ni.count) + delta);
     } else {
         n = gen_legal(p, mv.data());
     }
-    for (int i = 0; i < n; i++) {
-        const std::int64_t c = count_after_quick<Us>(p, mv[i]);
-        if (c >= 0) {
-            nodes += static_cast<u64>(c);
-        } else {
-            if (hashing) make_move(p, mv[i], u);
-            else make_move_nh(p, mv[i], u);
-            nodes += static_cast<u64>(count_legal_t<Us ^ 1>(p));
-            unmake_move(p, mv[i], u);
-        }
-    }
+    for (int i = 0; i < n; i++) nodes += count_after_quick<Us>(p, mv[i]);
 #if defined(VERIFY)
     // Debug build: recount every child by make/unmake and compare.
     {
+        Undo u;
         std::array<Move, 256> vm;
         const int vn = gen_legal(p, vm.data());
         u64 ref = 0;
@@ -414,43 +583,94 @@ u64 perft_body(Pos& p, int depth) {
     u64 nodes = 0;
 
     if (depth == 2) {
-        nodes = p.side == WHITE ? perft2<WHITE>(p, hashing) : perft2<BLACK>(p, hashing);
+        nodes = p.side == WHITE ? perft2<WHITE>(p) : perft2<BLACK>(p);
     } else if (hashing) {
         // Children probe the table before they are made: compute every child
-        // key, prefetch all their buckets, then make only the misses.
+        // key with a hoisted base key, prefetch in a sliding window, then make
+        // only the misses.
         const int n = gen_legal(p, mv.data());
         const int cd = depth - 1;
         std::array<u64, 256> keys;
-        for (int i = 0; i < n; i++) {
-            keys[i] = child_key(p, mv[i]);
-            if (cd == 2) __builtin_prefetch(&bucket2_for(keys[i]));
-            else __builtin_prefetch(&bucket_for(keys[i]));
+        u64 bk = p.key ^ zob_side;
+        if (p.ep != NO_EP) bk ^= zob_ep[p.ep];
+        if (p.side == WHITE) {
+            for (int i = 0; i < n; i++) keys[i] = child_key_t<WHITE>(p, mv[i], bk);
+        } else {
+            for (int i = 0; i < n; i++) keys[i] = child_key_t<BLACK>(p, mv[i], bk);
         }
-        for (int i = 0; i < n; i++) {
-            u64 c;
-            if (cd == 2 ? tt2_probe(keys[i], c) : tt_probe(keys[i], cd, c)) {
-                nodes += c;
-                continue;
-            }
-            make_move(p, mv[i], u);
+        constexpr int PF_DIST = 8;
+        if (cd == 2) {
+            const int pf_init = std::min(n, PF_DIST);
+            for (int i = 0; i < pf_init; i++) __builtin_prefetch(&bucket2_for(keys[i]));
+            for (int i = 0; i < n; i++) {
+                if (i + PF_DIST < n) __builtin_prefetch(&bucket2_for(keys[i + PF_DIST]));
+                u64 c;
+                if (tt2_probe(keys[i], c)) {
+                    nodes += c;
+                    continue;
+                }
 #if defined(VERIFY)
-            if (p.key != keys[i]) {
-                errln("VERIFY: child_key {:016x} != {:016x}", keys[i], p.key);
-                std::abort();
-            }
+                make_move(p, mv[i], u);
+                if (p.key != keys[i]) {
+                    errln("VERIFY: child_key {:016x} != {:016x}", keys[i], p.key);
+                    std::abort();
+                }
+#else
+                make_move_nh(p, mv[i], u);
 #endif
-            c = perft_body(p, cd);
-            if (cd == 2) tt2_store(keys[i], c);
-            else tt_store(keys[i], cd, c);
-            nodes += c;
-            unmake_move(p, mv[i], u);
+                c = p.side == WHITE ? perft2<WHITE>(p) : perft2<BLACK>(p);
+                tt2_store(keys[i], c);
+                nodes += c;
+                unmake_move(p, mv[i], u);
+            }
+        } else {
+            const int pf_init = std::min(n, PF_DIST);
+            for (int i = 0; i < pf_init; i++) __builtin_prefetch(&bucket_for(keys[i]));
+            for (int i = 0; i < n; i++) {
+                if (i + PF_DIST < n) __builtin_prefetch(&bucket_for(keys[i + PF_DIST]));
+                u64 c;
+                if (tt_probe(keys[i], cd, c)) {
+                    nodes += c;
+                    continue;
+                }
+#if defined(VERIFY)
+                make_move(p, mv[i], u);
+                if (p.key != keys[i]) {
+                    errln("VERIFY: child_key {:016x} != {:016x}", keys[i], p.key);
+                    std::abort();
+                }
+#else
+                make_move_nh(p, mv[i], u);
+                p.key = keys[i];
+#endif
+                c = perft_body(p, cd);
+                tt_store(keys[i], cd, c);
+                nodes += c;
+                unmake_move(p, mv[i], u);
+            }
         }
     } else {
         const int n = gen_legal(p, mv.data());
-        for (int i = 0; i < n; i++) {
-            make_move_nh(p, mv[i], u);
-            nodes += perft_body(p, depth - 1);
-            unmake_move(p, mv[i], u);
+        if (depth == 3) {
+            if (p.side == WHITE) {
+                for (int i = 0; i < n; i++) {
+                    make_move_nh(p, mv[i], u);
+                    nodes += perft2<BLACK>(p);
+                    unmake_move(p, mv[i], u);
+                }
+            } else {
+                for (int i = 0; i < n; i++) {
+                    make_move_nh(p, mv[i], u);
+                    nodes += perft2<WHITE>(p);
+                    unmake_move(p, mv[i], u);
+                }
+            }
+        } else {
+            for (int i = 0; i < n; i++) {
+                make_move_nh(p, mv[i], u);
+                nodes += perft_body(p, depth - 1);
+                unmake_move(p, mv[i], u);
+            }
         }
     }
     return nodes;
@@ -477,16 +697,16 @@ u64 perft(Pos& p, int depth) {
 
 namespace {
 
-// A three-ply prefix: root move, reply, reply.
+// A 2-ply or 3-ply prefix task.
 struct Task {
     std::array<Move, 3> m;
 };
 
-// Enumerate every legal three-ply prefix as a task. Restores p on return.
-// Three plies (not two) give enough tasks that threads finish at similar times.
-std::vector<Task> build_tasks(Pos& p) {
+// Enumerate every legal 2-ply prefix as a task, or 3-ply when 2-ply has too
+// few tasks for good load balance across g_threads. Restores p on return.
+std::vector<Task> build_tasks(Pos& p, int depth, int& split_ply) {
     std::vector<Task> tasks;
-    tasks.reserve(4096);
+    tasks.reserve(2048);
     std::array<Move, 256> mv1, mv2, mv3;
     Undo u1, u2;
 
@@ -494,13 +714,25 @@ std::vector<Task> build_tasks(Pos& p) {
     for (int i = 0; i < n1; i++) {
         make_move(p, mv1[i], u1);
         const int n2 = gen_legal(p, mv2.data());
-        for (int j = 0; j < n2; j++) {
-            make_move(p, mv2[j], u2);
-            const int n3 = gen_legal(p, mv3.data());
-            for (int k = 0; k < n3; k++) tasks.push_back(Task{{mv1[i], mv2[j], mv3[k]}});
-            unmake_move(p, mv2[j], u2);
-        }
+        for (int j = 0; j < n2; j++) tasks.push_back(Task{{mv1[i], mv2[j], 0}});
         unmake_move(p, mv1[i], u1);
+    }
+    split_ply = 2;
+
+    // Expand to 3 plies only when 2 plies don't provide enough tasks per thread.
+    if (depth >= 5 && tasks.size() < static_cast<std::size_t>(g_threads) * 16) {
+        std::vector<Task> tasks3;
+        tasks3.reserve(tasks.size() * 32);
+        for (const Task& t : tasks) {
+            make_move(p, t.m[0], u1);
+            make_move(p, t.m[1], u2);
+            const int n3 = gen_legal(p, mv3.data());
+            for (int k = 0; k < n3; k++) tasks3.push_back(Task{{t.m[0], t.m[1], mv3[k]}});
+            unmake_move(p, t.m[1], u2);
+            unmake_move(p, t.m[0], u1);
+        }
+        split_ply = 3;
+        return tasks3;
     }
     return tasks;
 }
@@ -509,6 +741,7 @@ struct Job {
     Pos root;
     const std::vector<Task>& tasks;
     int depth;
+    int split_ply;
     std::atomic<std::size_t> next{0};   // shared work index
 };
 
@@ -517,18 +750,32 @@ u64 worker(Job& job) {
     Pos p = job.root;
     Undo u1, u2, u3;
     u64 sum = 0;
+    const int rem_depth = job.depth - job.split_ply;
 
-    for (;;) {
-        const std::size_t i = job.next.fetch_add(1, std::memory_order_relaxed);
-        if (i >= job.tasks.size()) break;
-        const Task& t = job.tasks[i];
-        make_move(p, t.m[0], u1);
-        make_move(p, t.m[1], u2);
-        make_move(p, t.m[2], u3);
-        sum += perft(p, job.depth - 3);
-        unmake_move(p, t.m[2], u3);
-        unmake_move(p, t.m[1], u2);
-        unmake_move(p, t.m[0], u1);
+    if (job.split_ply == 2) {
+        for (;;) {
+            const std::size_t i = job.next.fetch_add(1, std::memory_order_relaxed);
+            if (i >= job.tasks.size()) break;
+            const Task& t = job.tasks[i];
+            make_move(p, t.m[0], u1);
+            make_move(p, t.m[1], u2);
+            sum += perft(p, rem_depth);
+            unmake_move(p, t.m[1], u2);
+            unmake_move(p, t.m[0], u1);
+        }
+    } else {
+        for (;;) {
+            const std::size_t i = job.next.fetch_add(1, std::memory_order_relaxed);
+            if (i >= job.tasks.size()) break;
+            const Task& t = job.tasks[i];
+            make_move(p, t.m[0], u1);
+            make_move(p, t.m[1], u2);
+            make_move(p, t.m[2], u3);
+            sum += perft(p, rem_depth);
+            unmake_move(p, t.m[2], u3);
+            unmake_move(p, t.m[1], u2);
+            unmake_move(p, t.m[0], u1);
+        }
     }
     return sum;
 }
@@ -539,10 +786,11 @@ u64 worker(Job& job) {
 u64 perft_root(Pos& root, int depth) {
     if (g_threads <= 1 || depth < 4) return perft(root, depth);
 
-    const std::vector<Task> tasks = build_tasks(root);
+    int split_ply = 2;
+    const std::vector<Task> tasks = build_tasks(root, depth, split_ply);
     if (tasks.empty()) return 0;
 
-    Job job{root, tasks, depth};
+    Job job{root, tasks, depth, split_ply};
     const std::size_t nth = std::min<std::size_t>(static_cast<std::size_t>(g_threads), tasks.size());
     std::vector<u64> sums(nth, 0);
 

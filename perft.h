@@ -29,11 +29,11 @@
 #error "USE_PEXT and USE_HQ are alternative slider schemes: define at most one"
 #endif
 
-#if defined(USE_PEXT)
+#if defined(USE_PEXT) || defined(__AVX2__)
 #include <immintrin.h>
-#if !defined(__BMI2__)
-#error "USE_PEXT needs BMI2: compile with -mbmi2 (or -march=haswell / -march=native on a BMI2 CPU)"
 #endif
+#if defined(USE_PEXT) && !defined(__BMI2__)
+#error "USE_PEXT needs BMI2: compile with -mbmi2 (or -march=haswell / -march=native on a BMI2 CPU)"
 #endif
 
 namespace perft {
@@ -179,12 +179,19 @@ inline u64 bishop_att(int sq, u64 occ) {
 // Each square has a mask of relevant blocker squares and a table of attack sets
 // indexed by the blockers. The index is either a magic multiply-and-shift or,
 // when built with USE_PEXT, a BMI2 PEXT gather of the masked occupancy.
+#if defined(USE_PEXT)
 struct Magic {
     u64 mask = 0;
-    u64 magic = 0;      // unused by PEXT
     u64* attacks = nullptr;
-    int shift = 0;      // unused by PEXT
 };
+#else
+struct Magic {
+    u64 mask = 0;
+    u64 magic = 0;
+    u64* attacks = nullptr;
+    int shift = 0;
+};
+#endif
 
 inline std::array<Magic, 64> rook_magic{}, bishop_magic{};
 
@@ -340,29 +347,40 @@ template <bool Hashing>
 
 // Zobrist key of the position after move m, without making it. Must match
 // make_move_impl<true> exactly (the VERIFY build checks this).
-inline u64 child_key(const Pos& p, Move m) {
-    const int from = from_sq(m), to = to_sq(m), side = p.side, opp = side ^ 1;
+template <int Us>
+inline u64 child_key_t(const Pos& p, Move m, u64 base_key) {
+    constexpr int side = Us, opp = Us ^ 1;
+    const int from = from_sq(m), to = to_sq(m);
     const int pc = p.board[from], type = piece_type(pc), cap = p.board[to];
-    u64 k = p.key ^ zob_side;
-    if (p.ep != NO_EP) k ^= zob_ep[p.ep];
+    u64 k = base_key;
     if (cap) k ^= zob_piece[cap][to];
     int newpc = pc;
     if (type == PAWN) {
-        if (to == p.ep && cap == EMPTY && file_of(from) != file_of(to)) {
+        if (to == p.ep && cap == EMPTY && file_of(from) != file_of(to)) [[unlikely]] {
             k ^= zob_piece[make_piece(PAWN, opp)][to + (side == WHITE ? -8 : 8)];
         } else if (std::abs(to - from) == 16) {
             const int ep = (from + to) >> 1;
             if (pawn_att[side][ep] & p.pieces[opp][PAWN]) k ^= zob_ep[ep];
         }
-        if (rank_of(to) == (side == WHITE ? 7 : 0)) newpc = make_piece(promo_index(m) + KNIGHT, side);
-    } else if (type == KING && std::abs(to - from) == 2) {
+        if (rank_of(to) == (side == WHITE ? 7 : 0)) [[unlikely]]
+            newpc = make_piece(promo_index(m) + KNIGHT, side);
+    } else if (type == KING && std::abs(to - from) == 2) [[unlikely]] {
         const int rf = (to > from) ? from + 3 : from - 4;
         const int rt = (to > from) ? from + 1 : from - 1;
         k ^= zob_piece[make_piece(ROOK, side)][rf] ^ zob_piece[make_piece(ROOK, side)][rt];
     }
     k ^= zob_piece[pc][from] ^ zob_piece[newpc][to];
-    k ^= zob_castle[p.castle] ^ zob_castle[p.castle & castle_mask[from] & castle_mask[to]];
+    if (p.castle) {
+        const int nc = p.castle & castle_mask[from] & castle_mask[to];
+        if (nc != p.castle) k ^= zob_castle[p.castle] ^ zob_castle[nc];
+    }
     return k;
+}
+
+inline u64 child_key(const Pos& p, Move m) {
+    u64 bk = p.key ^ zob_side;
+    if (p.ep != NO_EP) bk ^= zob_ep[p.ep];
+    return p.side == WHITE ? child_key_t<WHITE>(p, m, bk) : child_key_t<BLACK>(p, m, bk);
 }
 
 [[gnu::always_inline]] inline void make_move(Pos& p, Move m, Undo& u) {
@@ -387,7 +405,14 @@ inline u64 attackers_to(const Pos& p, int sq, int c, u64 occ) {
 }
 
 inline bool in_check(const Pos& p, int side) {
-    return attackers_to(p, p.ksq[side], side ^ 1, p.all) != 0;
+    const int sq = p.ksq[side], opp = side ^ 1;
+    const auto& en = p.pieces[opp];
+    if ((pawn_att[side][sq] & en[PAWN]) | (knight_att[sq] & en[KNIGHT])) return true;
+    const u64 eRQ = en[ROOK] | en[QUEEN];
+    if ((eRQ & rook_ray[sq]) && (rook_att(sq, p.all) & eRQ)) return true;
+    const u64 eBQ = en[BISHOP] | en[QUEEN];
+    if ((eBQ & bishop_ray[sq]) && (bishop_att(sq, p.all) & eBQ)) return true;
+    return false;
 }
 
 // Legal moves for the side to move. Written to out (which needs room for the
@@ -411,6 +436,13 @@ struct NullRay {
     std::uint8_t count;   // popcount(att & mask)
 };
 
+// Squares where an arrival changes the moves of the opponent's free pawns.
+struct NullPawns {
+    u64 left, right;        // capture squares
+    u64 one, two, one_dbl;  // pushes, double pushes, and pushes a double push passes
+    u64 last;               // promotion rank
+};
+
 struct NullInfo {
     std::array<u64, 7> bad;    // per piece type (index 0 unused)
     std::array<u64, 7> soft;
@@ -418,14 +450,30 @@ struct NullInfo {
     u64 upawns;                // opponent's unpinned pawns
     u64 pawn_sq;               // their push and capture squares
     u64 ray_sq;                // union of ray[].att
+    u64 bray_sq;               // union of bishop ray[].att
+    u64 rray_sq;               // union of rook ray[].att
     u64 their;                 // opponent's pieces
-    u64 sliders;               // its bishops, rooks and queens
+    u64 bsliders;              // its bishops and queens
+    u64 rsliders;              // its rooks and queens
     u64 knights;               // its unpinned knights
     u64 cap_bad;               // squares where a capture is never settled
     int pawn_base;             // their pawn moves before our move
+    u64 b1, r1;                // direct check rays from opp king (occ)
     u64 kb, kr;                // the opponent king's lines, through one of its own pieces
+    u64 epinned;               // enemy pieces currently pinned to opp king
     u64 pin_sq;                // squares its pinned pawns depend on
     u64 ring;                  // its king ring
+    u64 ring_occ;              // queenside castling b-square if relevant
+    u64 kblock;                // squares blocking/discovering our sliders to opp king (checks/pins)
+    u64 rblock;                // squares blocking/discovering our sliders to ring != oppK
+    u64 king_att1;             // squares near opp king attacked >= 1 time by us (opp king lifted)
+    u64 king_att2;             // squares near opp king attacked >= 2 times by us
+    u64 king_safe;             // opp king's currently legal step squares
+    u64 castle_k_mask;         // opp kingside castling attack-check squares if currently legal, else 0
+    u64 castle_q_mask;         // opp queenside castling attack-check squares if currently legal, else 0
+    int king_base;             // opp king's current legal moves (steps + castling)
+    NullPawns pn;              // precomputed opponent unpinned pawn move sets
+    int nb_rays;               // ray[0..nb_rays) are bishop rays, ray[nb_rays..nrays) are rook rays
     int nrays;
     std::array<NullRay, 32> ray;   // at most 2 per slider, 16 pieces
 };
@@ -435,101 +483,88 @@ inline constexpr u64 RANK_1_BB = 0xFFULL;
 
 // Legal moves of side c's pawns pw (none pinned, king not in check), with
 // occupancy occ and enemy pieces targets; a promotion counts four.
-inline int pawn_moves(u64 pw, u64 occ, u64 targets, int c) {
-    u64 one, two, cl, cr, last;
-    if (c == WHITE) {
+template <int C>
+inline int pawn_moves_t(u64 pw, u64 occ, u64 targets) {
+    u64 one, two, cl, cr;
+    constexpr u64 last = (C == WHITE) ? (RANK_1_BB << 56) : RANK_1_BB;
+    if constexpr (C == WHITE) {
         one = (pw << 8) & ~occ;
         two = ((one & (RANK_1_BB << 16)) << 8) & ~occ;
         cl = ((pw & ~FILE_A_BB) << 7) & targets;
         cr = ((pw & ~FILE_H_BB) << 9) & targets;
-        last = RANK_1_BB << 56;
     } else {
         one = (pw >> 8) & ~occ;
         two = ((one & (RANK_1_BB << 40)) >> 8) & ~occ;
         cl = ((pw & ~FILE_A_BB) >> 9) & targets;
         cr = ((pw & ~FILE_H_BB) >> 7) & targets;
-        last = RANK_1_BB;
     }
-    // one and two lie on different ranks, so they share a popcount.
     int n = std::popcount(one | two) + std::popcount(cl) + std::popcount(cr);
     if ((one | cl | cr) & last) [[unlikely]]
         n += 3 * (std::popcount(one & last) + std::popcount(cl & last) + std::popcount(cr & last));
     return n;
 }
 
+inline int pawn_moves(u64 pw, u64 occ, u64 targets, int c) {
+    return c == WHITE ? pawn_moves_t<WHITE>(pw, occ, targets) : pawn_moves_t<BLACK>(pw, occ, targets);
+}
+
 // Change in the opponent's reply count from our quiet move between the two
-// squares ft, which avoids soft. occ and ours are before the move; opp is the
+// squares ft, which avoids soft. occ and ours are before the move; Opp is the
 // opponent's colour.
-inline int null_delta(const NullInfo& ni, u64 occ, u64 ours, int opp, u64 ft) {
+template <int Opp>
+[[gnu::noinline]] inline int null_delta(const NullInfo& ni, u64 occ, u64 ours, u64 ft) {
     int d = 0;
     const u64 occ2 = occ ^ ft;
-    if (ft & ni.pawn_sq) d += pawn_moves(ni.upawns, occ2, ours ^ ft, opp) - ni.pawn_base;
-    if (ft & ni.ray_sq) {
-        for (int i = 0; i < ni.nrays; i++) {
+    if (ft & ni.pawn_sq) d += pawn_moves_t<Opp>(ni.upawns, occ2, ours ^ ft) - ni.pawn_base;
+    if (ft & ni.bray_sq) {
+        for (int i = 0; i < ni.nb_rays; i++) {
             const NullRay& r = ni.ray[i];
             if (!(r.att & ft)) continue;
-            const u64 a = r.rook ? rook_att(r.sq, occ2) : bishop_att(r.sq, occ2);
-            d += std::popcount(a & r.mask) - r.count;
+            d += std::popcount(bishop_att(r.sq, occ2) & r.mask) - r.count;
+        }
+    }
+    if (ft & ni.rray_sq) {
+        for (int i = ni.nb_rays; i < ni.nrays; i++) {
+            const NullRay& r = ni.ray[i];
+            if (!(r.att & ft)) continue;
+            d += std::popcount(rook_att(r.sq, occ2) & r.mask) - r.count;
         }
     }
     return d;
 }
 
-// A settled move f -> t leaves f and arrives on t. Unless one enemy slider or
-// pawn depends on both squares, the two effects on the reply count add up, so
-// the first is computed once per piece and the second for all moves at once.
-
 // Effect of vacating f alone. Sets joint_q and joint_c to the targets of quiet
 // moves and captures whose arrival may interact with it.
-inline int null_vacate(const NullInfo& ni, u64 occ, u64 ours, int opp, u64 bf, u64& joint_q, u64& joint_c) {
+template <int Opp>
+[[gnu::noinline]] inline int null_vacate(const NullInfo& ni, u64 occ, u64 ours, u64 bf, u64& joint_q, u64& joint_c) {
     int d = 0;
     const int f = std::countr_zero(bf);
     const u64 occ2 = occ ^ bf;
     u64 line = 0;
-    if (bf & ni.ray_sq) {
-        for (int i = 0; i < ni.nrays; i++) {
+    if (bf & ni.bray_sq) {
+        for (int i = 0; i < ni.nb_rays; i++) {
             const NullRay& r = ni.ray[i];
             if (!(r.att & bf)) continue;
-            const u64 a = r.rook ? rook_att(r.sq, occ2) : bishop_att(r.sq, occ2);
-            d += std::popcount(a & r.mask) - r.count;
+            d += std::popcount(bishop_att(r.sq, occ2) & r.mask) - r.count;
+            line |= line_through[r.sq][f];
+        }
+    }
+    if (bf & ni.rray_sq) {
+        for (int i = ni.nb_rays; i < ni.nrays; i++) {
+            const NullRay& r = ni.ray[i];
+            if (!(r.att & bf)) continue;
+            d += std::popcount(rook_att(r.sq, occ2) & r.mask) - r.count;
             line |= line_through[r.sq][f];
         }
     }
     joint_q = joint_c = line;
     if (bf & ni.pawn_sq) {
-        d += pawn_moves(ni.upawns, occ2, ours ^ bf, opp) - ni.pawn_base;
+        d += pawn_moves_t<Opp>(ni.upawns, occ2, ours ^ bf) - ni.pawn_base;
         const u64 file = FILE_A_BB << file_of(f);
         joint_q |= file;
         joint_c |= (file | ((file & ~FILE_A_BB) >> 1) | ((file & ~FILE_H_BB) << 1)) & ni.upawns;
     }
     return d;
-}
-
-// Squares where an arrival changes the moves of the opponent's free pawns.
-struct NullPawns {
-    u64 left, right;        // capture squares
-    u64 one, two, one_dbl;  // pushes, double pushes, and pushes a double push passes
-    u64 last;               // promotion rank
-};
-
-inline NullPawns null_pawns(u64 pw, u64 occ, int c) {
-    NullPawns n;
-    if (c == WHITE) {
-        n.left = (pw & ~FILE_A_BB) << 7;
-        n.right = (pw & ~FILE_H_BB) << 9;
-        n.one = (pw << 8) & ~occ;
-        n.two = ((n.one & (RANK_1_BB << 16)) << 8) & ~occ;
-        n.one_dbl = n.two >> 8;
-        n.last = RANK_1_BB << 56;
-    } else {
-        n.left = (pw & ~FILE_A_BB) >> 9;
-        n.right = (pw & ~FILE_H_BB) >> 7;
-        n.one = (pw >> 8) & ~occ;
-        n.two = ((n.one & (RANK_1_BB << 40)) >> 8) & ~occ;
-        n.one_dbl = n.two << 8;
-        n.last = RANK_1_BB;
-    }
-    return n;
 }
 
 // Summed effect of a quiet arrival on each square of set.
@@ -538,54 +573,98 @@ inline int null_arrive(const NullInfo& ni, const NullPawns& pn, u64 set) {
     if (set & ni.pawn_sq) {
         d += std::popcount(set & pn.left) + std::popcount(set & pn.right) - std::popcount(set & (pn.one | pn.two)) -
              std::popcount(set & pn.one_dbl);
-        if (const u64 s = set & pn.last)
+        if (const u64 s = set & pn.last) [[unlikely]]
             d += 3 * (std::popcount(s & pn.left) + std::popcount(s & pn.right) - std::popcount(s & pn.one));
     }
-    for (int i = 0; i < ni.nrays; i++) {
-        const NullRay& r = ni.ray[i];
-        const u64 m = r.att & r.mask;
-        for (u64 t = set & r.att; t; t &= t - 1) d -= std::popcount(m & beyond[r.sq][std::countr_zero(t)]);
+    if (set & ni.bray_sq) {
+        for (int i = 0; i < ni.nb_rays; i++) {
+            const NullRay& r = ni.ray[i];
+            u64 t = set & r.att;
+            if (!t) continue;
+            const u64 m = r.att & r.mask;
+            const auto& bey = beyond[r.sq];
+            for (; t; t &= t - 1) d -= std::popcount(m & bey[std::countr_zero(t)]);
+        }
+    }
+    if (set & ni.rray_sq) {
+        for (int i = ni.nb_rays; i < ni.nrays; i++) {
+            const NullRay& r = ni.ray[i];
+            u64 t = set & r.att;
+            if (!t) continue;
+            const u64 m = r.att & r.mask;
+            const auto& bey = beyond[r.sq];
+            for (; t; t &= t - 1) d -= std::popcount(m & bey[std::countr_zero(t)]);
+        }
     }
     return d;
 }
 
 // The same for a capture on each square of set (none pinned, none beside the king).
-inline int null_arrive_capture(const NullInfo& ni, const NullPawns& pn, u64 occ, u64 ours, int opp, u64 set) {
-    int d = std::popcount(set & pn.left) + std::popcount(set & pn.right);
-    if (const u64 s = set & pn.last) d += 3 * (std::popcount(s & pn.left) + std::popcount(s & pn.right));
-    for (int i = 0; i < ni.nrays; i++) {
-        const NullRay& r = ni.ray[i];
-        d += std::popcount(set & r.att & r.line);
-        if (set & bit(r.sq)) d -= r.count;
+template <int Opp>
+inline int null_arrive_capture(const NullInfo& ni, const NullPawns& pn, u64 occ, u64 ours, u64 set) {
+    int d = 0;
+    if (set & ni.pawn_sq) {
+        d += std::popcount(set & pn.left) + std::popcount(set & pn.right);
+        if (const u64 s = set & pn.last) [[unlikely]]
+            d += 3 * (std::popcount(s & pn.left) + std::popcount(s & pn.right));
     }
-    if (const u64 pw = set & ni.upawns) d -= pawn_moves(pw, occ, ours, opp);
-    for (u64 t = set; t; t &= t - 1) {
-        const u64 k = knight_att[std::countr_zero(t)];
-        d += std::popcount(k & ni.knights);
-        if (t & -t & ni.knights) d -= std::popcount(k & ~ni.their);
+    if ((set & ni.bray_sq) || (set & ni.bsliders)) {
+        for (int i = 0; i < ni.nb_rays; i++) {
+            const NullRay& r = ni.ray[i];
+            d += std::popcount(set & r.att & r.line);
+            if (set & bit(r.sq)) d -= r.count;
+        }
+    }
+    if ((set & ni.rray_sq) || (set & ni.rsliders)) {
+        for (int i = ni.nb_rays; i < ni.nrays; i++) {
+            const NullRay& r = ni.ray[i];
+            d += std::popcount(set & r.att & r.line);
+            if (set & bit(r.sq)) d -= r.count;
+        }
+    }
+    if (const u64 pw = set & ni.upawns) d -= pawn_moves_t<Opp>(pw, occ, ours);
+    if (ni.knights) {
+        for (u64 t = set; t; t &= t - 1) {
+            const int sq = std::countr_zero(t);
+            const u64 k = knight_att[sq];
+            d += std::popcount(k & ni.knights);
+            if (bit(sq) & ni.knights) d -= std::popcount(k & ~ni.their);
+        }
     }
     return d;
 }
 
 // Change in the opponent's reply count from our capture f -> t of an
-// opponent piece of type xt (no promotion, no en passant). Occupancy only
-// changes on f; t changes owner. The captured piece's moves go (it is not
-// pinned: t avoids cap_bad), and the opponent's knights, pawns and sliders
-// that reach t gain a capture there. Its king cannot reach t (cap_bad).
-inline int null_capture_delta(const NullInfo& ni, u64 occ, u64 ours, int opp, u64 bf, u64 bt, int xt) {
+// opponent piece of type xt (no promotion, no en passant).
+template <int Opp>
+[[gnu::noinline]] inline int null_capture_delta(const NullInfo& ni, u64 occ, u64 ours, u64 bf, u64 bt, int xt) {
     const u64 occ2 = occ ^ bf, their2 = ni.their ^ bt;
-    int d = std::popcount(knight_att[std::countr_zero(bt)] & ni.knights);
-    if (xt == KNIGHT) d -= std::popcount(knight_att[std::countr_zero(bt)] & ~ni.their);
+    int d = 0;
+    if (ni.knights) {
+        const u64 k = knight_att[std::countr_zero(bt)];
+        d = std::popcount(k & ni.knights);
+        if (xt == KNIGHT) d -= std::popcount(k & ~ni.their);
+    }
     if (((bf | bt) & ni.pawn_sq) || (bt & ni.upawns))
-        d += pawn_moves(ni.upawns & ~bt, occ2, ours ^ bf ^ bt, opp) - ni.pawn_base;
-    if (((bf | bt) & ni.ray_sq) || (bt & ni.sliders)) {
-        for (int i = 0; i < ni.nrays; i++) {
+        d += pawn_moves_t<Opp>(ni.upawns & ~bt, occ2, ours ^ bf ^ bt) - ni.pawn_base;
+    const u64 fb = bf | bt;
+    if ((fb & ni.bray_sq) || (bt & ni.bsliders)) {
+        for (int i = 0; i < ni.nb_rays; i++) {
             const NullRay& r = ni.ray[i];
             if (bit(r.sq) == bt) {
                 d -= r.count;
-            } else if (r.att & (bf | bt)) {
-                const u64 a = r.rook ? rook_att(r.sq, occ2) : bishop_att(r.sq, occ2);
-                d += std::popcount(a & ~their2 & r.line) - r.count;
+            } else if (r.att & fb) {
+                d += std::popcount(bishop_att(r.sq, occ2) & ~their2 & r.line) - r.count;
+            }
+        }
+    }
+    if ((fb & ni.rray_sq) || (bt & ni.rsliders)) {
+        for (int i = ni.nb_rays; i < ni.nrays; i++) {
+            const NullRay& r = ni.ray[i];
+            if (bit(r.sq) == bt) {
+                d -= r.count;
+            } else if (r.att & fb) {
+                d += std::popcount(rook_att(r.sq, occ2) & ~their2 & r.line) - r.count;
             }
         }
     }
@@ -598,7 +677,7 @@ inline int null_capture_delta(const NullInfo& ni, u64 occ, u64 ours, int opp, u6
 // receives the rest. Both totals are added to.
 // Us must be the side to move, and it must not be in check.
 template <int Us>
-int gen_legal_null(Pos& p, Move* out, const NullInfo& ni, u64& quiet, std::int64_t& delta);
+int gen_legal_null(Pos& p, Move* out, const NullInfo& ni, u64 pinned, u64& quiet, std::int64_t& delta);
 
 // Number of legal moves for the side to move, without generating them.
 // count_legal_t<Us> does the same when the side to move Us is known.
@@ -667,30 +746,58 @@ inline Bucket2& bucket2_for(u64 key) { return htable2[bucket_index(key, hbuckets
 inline bool tt2_probe(u64 key, u64& nodes) {
     Bucket2& bk = bucket2_for(key);
     const u64 tag = key << 24;
-    for (u64& e : bk.e) {
-        const u64 v = std::atomic_ref<u64>(e).load(std::memory_order_relaxed);
-        if ((v & ~TT2_COUNT_MASK) == tag && (v & TT2_COUNT_MASK)) {
-            nodes = (v & TT2_COUNT_MASK) - 1;
+#if defined(__AVX2__)
+    const __m256i vtag = _mm256_set1_epi64x(static_cast<long long>(tag));
+    const __m256i vmask = _mm256_set1_epi64x(static_cast<long long>(~TT2_COUNT_MASK));
+    const __m256i v0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&bk.e[0]));
+    const __m256i v1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&bk.e[4]));
+    const __m256i m0 = _mm256_cmpeq_epi64(_mm256_and_si256(v0, vmask), vtag);
+    const __m256i m1 = _mm256_cmpeq_epi64(_mm256_and_si256(v1, vmask), vtag);
+    unsigned mask = static_cast<unsigned>(_mm256_movemask_pd(_mm256_castsi256_pd(m0))) |
+                    (static_cast<unsigned>(_mm256_movemask_pd(_mm256_castsi256_pd(m1))) << 4);
+    for (; mask; mask &= mask - 1) {
+        const u64 v = std::atomic_ref<u64>(bk.e[std::countr_zero(mask)]).load(std::memory_order_relaxed);
+        const u64 d = (v ^ tag) - 1;
+        if (d < TT2_COUNT_MASK) {
+            nodes = d;
             return true;
         }
     }
     return false;
+#else
+    for (u64& e : bk.e) {
+        const u64 v = std::atomic_ref<u64>(e).load(std::memory_order_relaxed);
+        const u64 d = (v ^ tag) - 1;
+        if (d < TT2_COUNT_MASK) {
+            nodes = d;
+            return true;
+        }
+    }
+    return false;
+#endif
 }
 
 inline void tt2_store(u64 key, u64 nodes) {
     if (nodes >= TT2_COUNT_MASK) return;
     Bucket2& bk = bucket2_for(key);
-    // Replace the entry holding the smallest count (an empty one counts 0).
+    const u64 nc = nodes + 1;
+    // Fill an empty slot if present, else replace the smallest entry if larger.
     int victim = 0;
     u64 least = ~u64{0};
     for (int i = 0; i < TT2_SLOTS; i++) {
         const u64 c = std::atomic_ref<u64>(bk.e[i]).load(std::memory_order_relaxed) & TT2_COUNT_MASK;
+        if (c == 0) {
+            victim = i;
+            least = 0;
+            break;
+        }
         if (c < least) {
             least = c;
             victim = i;
         }
     }
-    std::atomic_ref<u64>(bk.e[victim]).store((key << 24) | (nodes + 1), std::memory_order_relaxed);
+    if (nc <= least) return;
+    std::atomic_ref<u64>(bk.e[victim]).store((key << 24) | nc, std::memory_order_relaxed);
 }
 
 inline bool tt_probe(u64 key, int depth, u64& nodes) {
@@ -710,17 +817,23 @@ inline void tt_store(u64 key, int depth, u64 nodes) {
     if (nodes > TT_NODE_MASK) return;
     Bucket& bk = bucket_for(key);
     const u64 b = (static_cast<u64>(depth) << 56) | nodes;
-    // Replace the entry holding the smallest subtree (an empty one counts 0).
+    // Fill an empty slot if present, else replace the smallest subtree if larger.
     int victim = 0;
     u64 least = ~u64{0};
     for (int i = 0; i < TT_SLOTS; i++) {
         const u64 bi = std::atomic_ref<u64>(bk.slot[i].b).load(std::memory_order_relaxed);
+        if (bi == 0) {
+            victim = i;
+            least = 0;
+            break;
+        }
         const u64 cnt = bi & TT_NODE_MASK;
         if (cnt < least) {
             least = cnt;
             victim = i;
         }
     }
+    if (least && nodes <= least) return;
     std::atomic_ref<u64>(bk.slot[victim].b).store(b, std::memory_order_relaxed);
     std::atomic_ref<u64>(bk.slot[victim].a).store(key ^ b, std::memory_order_relaxed);
 }
