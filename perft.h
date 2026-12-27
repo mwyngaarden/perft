@@ -29,7 +29,7 @@
 #error "USE_PEXT and USE_HQ are alternative slider schemes: define at most one"
 #endif
 
-#if defined(USE_PEXT) || defined(__AVX2__)
+#if defined(USE_PEXT) || defined(__AVX2__) || defined(__AVX512F__)
 #include <immintrin.h>
 #endif
 #if defined(USE_PEXT) && !defined(__BMI2__)
@@ -135,55 +135,23 @@ inline std::array<u64, 64> zone_knight{}, zone_bishop{}, zone_rook{};
 // Fill every table. Must run before any board is used.
 void init_tables();
 
+#if defined(RUNTIME_DISPATCH)
+enum class Isa { Generic, Avx2Magic, Avx2Pext, Avx512Pext };
+Isa active_isa();
+bool active_isa_uses_pext();
+#endif
+
 // ---------------------------------------------------------------------------
-// Sliding attacks (tables filled in board.cpp)
+// Sliding attack tables (filled in board.cpp)
 // ---------------------------------------------------------------------------
 
 #if defined(USE_HQ)
-// Hyperbola Quintessence (built with USE_HQ): no per-square attack tables.
-// With o the blockers on one line through the slider (file, diagonal or
-// anti-diagonal, slider excluded) and r the slider bit, o - r borrows through
-// the empty squares above the slider up to the first blocker, so o ^ (o - r)
-// is the ray upwards. The same on the byte-swapped (rank-mirrored) board gives
-// the ray downwards. Byte swapping does not reverse a rank, so rank attacks
-// come from a small table indexed by the six inner squares of the rank.
 struct HqMasks {
     u64 file = 0, diag = 0, anti = 0;   // each line through the square, square excluded
 };
 
 inline std::array<HqMasks, 64> hq_mask{};
 inline std::array<std::array<std::uint8_t, 64>, 8> rank_attacks{};  // [file][inner occupancy]
-
-inline u64 hq_line(int sq, u64 occ, u64 mask) {
-    u64 fwd = occ & mask;
-    u64 rev = std::byteswap(fwd);
-    fwd -= bit(sq);
-    rev -= bit(sq ^ 56);                // byteswap(bit(sq))
-    return (fwd ^ std::byteswap(rev)) & mask;
-}
-
-inline u64 hq_rank(int sq, u64 occ) {
-    const int r8 = sq & 56;
-    return u64{rank_attacks[file_of(sq)][(occ >> (r8 + 1)) & 63]} << r8;
-}
-
-inline u64 rook_att(int sq, u64 occ) {
-    return hq_line(sq, occ, hq_mask[sq].file) | hq_rank(sq, occ);
-}
-
-inline u64 bishop_att(int sq, u64 occ) {
-    const HqMasks& m = hq_mask[sq];
-    return hq_line(sq, occ, m.diag) | hq_line(sq, occ, m.anti);
-}
-#else
-// Each square has a mask of relevant blocker squares and a table of attack sets
-// indexed by the blockers. The index is either a magic multiply-and-shift or,
-// when built with USE_PEXT, a BMI2 PEXT gather of the masked occupancy.
-#if defined(USE_PEXT)
-struct Magic {
-    u64 mask = 0;
-    u64* attacks = nullptr;
-};
 #else
 struct Magic {
     u64 mask = 0;
@@ -191,31 +159,18 @@ struct Magic {
     u64* attacks = nullptr;
     int shift = 0;
 };
-#endif
+
+struct PextMagic {
+    u64 mask = 0;
+    u64* attacks = nullptr;
+};
 
 inline std::array<Magic, 64> rook_magic{}, bishop_magic{};
-
-inline u64 slider_index(const Magic& m, u64 occ) {
-#if defined(USE_PEXT)
-    return _pext_u64(occ, m.mask);
-#else
-    return ((occ & m.mask) * m.magic) >> m.shift;
-#endif
-}
-
-inline u64 rook_att(int sq, u64 occ) {
-    const Magic& m = rook_magic[sq];
-    return m.attacks[slider_index(m, occ)];
-}
-
-inline u64 bishop_att(int sq, u64 occ) {
-    const Magic& m = bishop_magic[sq];
-    return m.attacks[slider_index(m, occ)];
-}
+inline std::array<PextMagic, 64> rook_pext{}, bishop_pext{};
 #endif
 
 // ---------------------------------------------------------------------------
-// Position: state, make/unmake, hash
+// Position: state, hash, basic board helpers
 // ---------------------------------------------------------------------------
 
 // Board state: bitboards per (side, type), per-side and total occupancy, and a
@@ -268,6 +223,175 @@ inline void move_piece_bits(Pos& p, int c, int type, int from, int to) {
     p.board[from] = EMPTY;
     p.board[to] = static_cast<std::uint8_t>(make_piece(type, c));
 }
+
+// ---------------------------------------------------------------------------
+// Null-move structures and transposition table globals (shared across ISAs)
+// ---------------------------------------------------------------------------
+
+struct NullRay {
+    u64 att;              // squares the slider reaches along this kind of line
+    u64 mask;             // squares it may move to (not its own; pin line if pinned)
+    u64 line;             // its pin line, or every square
+    std::uint8_t sq;
+    bool rook;            // rook lines, else bishop lines
+    std::uint8_t count;   // popcount(att & mask)
+};
+
+// Squares where an arrival changes the moves of the opponent's free pawns.
+struct NullPawns {
+    u64 left, right;        // capture squares
+    u64 one, two, one_dbl;  // pushes, double pushes, and pushes a double push passes
+    u64 last;               // promotion rank
+};
+
+struct NullInfo {
+    std::array<u64, 7> bad;    // per piece type (index 0 unused)
+    std::array<u64, 7> soft;
+    u64 count;                 // opponent's legal moves on the null board
+    u64 pw_push;               // opponent's pawns allowed to push (unpinned | file-pinned)
+    u64 pw_cl;                 // opponent's pawns allowed to capture left (unpinned | left-diag-pinned)
+    u64 pw_cr;                 // opponent's pawns allowed to capture right (unpinned | right-diag-pinned)
+    u64 pw_any;                // pw_push | pw_cl | pw_cr
+    u64 pawn_sq;               // their push and capture squares
+    u64 ray_sq;                // union of ray[].att
+    u64 bray_sq;               // union of bishop ray[].att
+    u64 rray_sq;               // union of rook ray[].att
+    u64 their;                 // opponent's pieces
+    u64 bsliders;              // its bishops and queens
+    u64 rsliders;              // its rooks and queens
+    u64 knights;               // its unpinned knights
+    u64 cap_bad;               // squares where a capture needs king/pin/castle handling
+    u64 cap_hard;              // squares where a capture is never settled (epinned or castle rook)
+    int pawn_base;             // their pawn moves before our move
+    u64 b1, r1;                // direct check rays from opp king (occ)
+    u64 kb, kr;                // the opponent king's lines, through one of its own pieces
+    u64 epinned;               // enemy pieces currently pinned to opp king
+    u64 ring;                  // its king ring
+    u64 ring_occ;              // queenside castling b-square if relevant
+    u64 kblock;                // squares blocking/discovering our sliders to opp king (disc checks/pins)
+    u64 kblock_unpin;          // empty squares on a pin line whose occupation unpins an enemy piece
+    u64 rblock;                // squares blocking/discovering our sliders to ring != oppK
+    u64 king_att1;             // squares near opp king attacked >= 1 time by us (opp king lifted)
+    u64 king_att2;             // squares near opp king attacked >= 2 times by us
+    u64 king_safe;             // opp king's currently legal step squares
+    u64 castle_k_mask;         // opp kingside castling attack-check squares if currently legal, else 0
+    u64 castle_q_mask;         // opp queenside castling attack-check squares if currently legal, else 0
+    int king_base;             // opp king's current legal moves (steps + castling)
+    NullPawns pn;              // precomputed opponent unpinned pawn move sets
+    int nb_rays;               // ray[0..nb_rays) are bishop rays, ray[nb_rays..nrays) are rook rays
+    int nrays;
+    std::array<NullRay, 32> ray;   // at most 2 per slider, 16 pieces
+};
+
+inline constexpr u64 FILE_A_BB = 0x0101010101010101ULL, FILE_H_BB = FILE_A_BB << 7;
+inline constexpr u64 RANK_1_BB = 0xFFULL;
+
+inline constexpr int TT_MIN_DEPTH = 2;
+inline constexpr u64 TT_NODE_MASK = (u64{1} << 56) - 1;
+
+struct HEntry {
+    u64 a = 0;
+    u64 b = 0;
+};
+
+inline constexpr int TT_SLOTS = 4;
+struct alignas(64) Bucket {
+    HEntry slot[TT_SLOTS];
+};
+
+inline Bucket* htable = nullptr;     // null when the table is disabled (-H 0)
+inline std::size_t hbuckets = 0;     // number of buckets
+
+inline constexpr int TT2_SLOTS = 8;
+inline constexpr u64 TT2_COUNT_MASK = (u64{1} << 24) - 1;
+struct alignas(64) Bucket2 {
+    u64 e[TT2_SLOTS];
+};
+
+inline Bucket2* htable2 = nullptr;
+inline std::size_t hbuckets2 = 0;
+
+// Share of the -H budget, in percent, given to the depth-2 table.
+inline constexpr std::size_t TT2_SHARE = 75;
+
+// Allocate tables of about mb MiB in all (0 disables them). Returns false on allocation failure.
+bool hash_init(std::size_t mb);
+void hash_clear();
+void hash_free();
+
+// Top-level entry points (dispatched to the active ISA when RUNTIME_DISPATCH is set).
+// Omitted inside PERFT_KERNEL_NS kernel TUs so ADL on perft::Pos resolves solely
+// to the kernel's own ISA-specific definitions.
+#ifndef PERFT_KERNEL_NS
+int gen_legal(Pos& p, Move* out);
+int count_legal(const Pos& p);
+u64 perft(Pos& p, int depth);
+u64 perft_root(Pos& root, int depth);
+u64 divide(Pos& p, int depth);
+#endif
+double now();
+
+// Checks and reports (check.cpp)
+int run_suite(int max_depth);
+int run_bench(int depth);
+int run_file(const std::string& path, int max_depth);
+
+// ---------------------------------------------------------------------------
+// ISA-specific inline kernels (scoped into PERFT_KERNEL_NS under RUNTIME_DISPATCH
+// so each target ISA compiles with its own instruction set without ODR conflicts)
+// ---------------------------------------------------------------------------
+
+#ifdef PERFT_KERNEL_NS
+namespace PERFT_KERNEL_NS {
+#endif
+
+#if defined(USE_HQ)
+inline u64 hq_line(int sq, u64 occ, u64 mask) {
+    u64 fwd = occ & mask;
+    u64 rev = std::byteswap(fwd);
+    fwd -= bit(sq);
+    rev -= bit(sq ^ 56);                // byteswap(bit(sq))
+    return (fwd ^ std::byteswap(rev)) & mask;
+}
+
+inline u64 hq_rank(int sq, u64 occ) {
+    const int r8 = sq & 56;
+    return u64{rank_attacks[file_of(sq)][(occ >> (r8 + 1)) & 63]} << r8;
+}
+
+inline u64 rook_att(int sq, u64 occ) {
+    return hq_line(sq, occ, hq_mask[sq].file) | hq_rank(sq, occ);
+}
+
+inline u64 bishop_att(int sq, u64 occ) {
+    const HqMasks& m = hq_mask[sq];
+    return hq_line(sq, occ, m.diag) | hq_line(sq, occ, m.anti);
+}
+#elif defined(USE_PEXT)
+inline u64 rook_att(int sq, u64 occ) {
+    const PextMagic& m = rook_pext[sq];
+    return m.attacks[_pext_u64(occ, m.mask)];
+}
+
+inline u64 bishop_att(int sq, u64 occ) {
+    const PextMagic& m = bishop_pext[sq];
+    return m.attacks[_pext_u64(occ, m.mask)];
+}
+#else
+inline u64 slider_index(const Magic& m, u64 occ) {
+    return ((occ & m.mask) * m.magic) >> m.shift;
+}
+
+inline u64 rook_att(int sq, u64 occ) {
+    const Magic& m = rook_magic[sq];
+    return m.attacks[slider_index(m, occ)];
+}
+
+inline u64 bishop_att(int sq, u64 occ) {
+    const Magic& m = bishop_magic[sq];
+    return m.attacks[slider_index(m, occ)];
+}
+#endif
 
 // Make a legal move. Bitboards are updated with XOR toggles: a capture is
 // removed from the enemy sets and our arrival on an occupied square leaves
@@ -352,8 +476,7 @@ inline u64 child_key_t(const Pos& p, Move m, u64 base_key) {
     constexpr int side = Us, opp = Us ^ 1;
     const int from = from_sq(m), to = to_sq(m);
     const int pc = p.board[from], type = piece_type(pc), cap = p.board[to];
-    u64 k = base_key;
-    if (cap) k ^= zob_piece[cap][to];
+    u64 k = base_key ^ zob_piece[cap][to];
     int newpc = pc;
     if (type == PAWN) {
         if (to == p.ep && cap == EMPTY && file_of(from) != file_of(to)) [[unlikely]] {
@@ -415,93 +538,39 @@ inline bool in_check(const Pos& p, int side) {
     return false;
 }
 
-// Legal moves for the side to move. Written to out (which needs room for the
-// maximum legal move count), or only counted when out is nullptr. p is restored
-// before returning.
+// Legal moves for the side to move.
+#ifdef PERFT_KERNEL_NS
 int gen_legal(Pos& p, Move* out);
+#endif
 
-// Null-move counting at a depth-2 node (built by null_info in search.cpp).
-// A quiet move whose from and to squares avoid bad[piece type] leaves the
-// opponent's reply count at `count`. One that avoids soft[piece type] (the
-// king-related part of bad) changes it only through the mobility of the
-// opponent's unpinned pawns and its sliders, by null_delta. A capture whose
-// squares avoid soft, and whose target avoids cap_bad, changes it by
-// null_capture_delta.
-struct NullRay {
-    u64 att;              // squares the slider reaches along this kind of line
-    u64 mask;             // squares it may move to (not its own; pin line if pinned)
-    u64 line;             // its pin line, or every square
-    std::uint8_t sq;
-    bool rook;            // rook lines, else bishop lines
-    std::uint8_t count;   // popcount(att & mask)
-};
-
-// Squares where an arrival changes the moves of the opponent's free pawns.
-struct NullPawns {
-    u64 left, right;        // capture squares
-    u64 one, two, one_dbl;  // pushes, double pushes, and pushes a double push passes
-    u64 last;               // promotion rank
-};
-
-struct NullInfo {
-    std::array<u64, 7> bad;    // per piece type (index 0 unused)
-    std::array<u64, 7> soft;
-    u64 count;                 // opponent's legal moves on the null board
-    u64 upawns;                // opponent's unpinned pawns
-    u64 pawn_sq;               // their push and capture squares
-    u64 ray_sq;                // union of ray[].att
-    u64 bray_sq;               // union of bishop ray[].att
-    u64 rray_sq;               // union of rook ray[].att
-    u64 their;                 // opponent's pieces
-    u64 bsliders;              // its bishops and queens
-    u64 rsliders;              // its rooks and queens
-    u64 knights;               // its unpinned knights
-    u64 cap_bad;               // squares where a capture is never settled
-    int pawn_base;             // their pawn moves before our move
-    u64 b1, r1;                // direct check rays from opp king (occ)
-    u64 kb, kr;                // the opponent king's lines, through one of its own pieces
-    u64 epinned;               // enemy pieces currently pinned to opp king
-    u64 pin_sq;                // squares its pinned pawns depend on
-    u64 ring;                  // its king ring
-    u64 ring_occ;              // queenside castling b-square if relevant
-    u64 kblock;                // squares blocking/discovering our sliders to opp king (checks/pins)
-    u64 rblock;                // squares blocking/discovering our sliders to ring != oppK
-    u64 king_att1;             // squares near opp king attacked >= 1 time by us (opp king lifted)
-    u64 king_att2;             // squares near opp king attacked >= 2 times by us
-    u64 king_safe;             // opp king's currently legal step squares
-    u64 castle_k_mask;         // opp kingside castling attack-check squares if currently legal, else 0
-    u64 castle_q_mask;         // opp queenside castling attack-check squares if currently legal, else 0
-    int king_base;             // opp king's current legal moves (steps + castling)
-    NullPawns pn;              // precomputed opponent unpinned pawn move sets
-    int nb_rays;               // ray[0..nb_rays) are bishop rays, ray[nb_rays..nrays) are rook rays
-    int nrays;
-    std::array<NullRay, 32> ray;   // at most 2 per slider, 16 pieces
-};
-
-inline constexpr u64 FILE_A_BB = 0x0101010101010101ULL, FILE_H_BB = FILE_A_BB << 7;
-inline constexpr u64 RANK_1_BB = 0xFFULL;
-
-// Legal moves of side c's pawns pw (none pinned, king not in check), with
-// occupancy occ and enemy pieces targets; a promotion counts four.
+// Legal moves of side c's pawns (split into push-, left-capture-, and
+// right-capture-capable sets so pinned pawns are handled set-wise alongside
+// unpinned pawns), with occupancy occ and enemy pieces targets; a promotion
+// counts four.
 template <int C>
-inline int pawn_moves_t(u64 pw, u64 occ, u64 targets) {
+inline int pawn_moves_3(u64 pw_push, u64 pw_cl, u64 pw_cr, u64 occ, u64 targets) {
     u64 one, two, cl, cr;
     constexpr u64 last = (C == WHITE) ? (RANK_1_BB << 56) : RANK_1_BB;
     if constexpr (C == WHITE) {
-        one = (pw << 8) & ~occ;
+        one = (pw_push << 8) & ~occ;
         two = ((one & (RANK_1_BB << 16)) << 8) & ~occ;
-        cl = ((pw & ~FILE_A_BB) << 7) & targets;
-        cr = ((pw & ~FILE_H_BB) << 9) & targets;
+        cl = ((pw_cl & ~FILE_A_BB) << 7) & targets;
+        cr = ((pw_cr & ~FILE_H_BB) << 9) & targets;
     } else {
-        one = (pw >> 8) & ~occ;
+        one = (pw_push >> 8) & ~occ;
         two = ((one & (RANK_1_BB << 40)) >> 8) & ~occ;
-        cl = ((pw & ~FILE_A_BB) >> 9) & targets;
-        cr = ((pw & ~FILE_H_BB) >> 7) & targets;
+        cl = ((pw_cl & ~FILE_A_BB) >> 9) & targets;
+        cr = ((pw_cr & ~FILE_H_BB) >> 7) & targets;
     }
     int n = std::popcount(one | two) + std::popcount(cl) + std::popcount(cr);
     if ((one | cl | cr) & last) [[unlikely]]
         n += 3 * (std::popcount(one & last) + std::popcount(cl & last) + std::popcount(cr & last));
     return n;
+}
+
+template <int C>
+inline int pawn_moves_t(u64 pw, u64 occ, u64 targets) {
+    return pawn_moves_3<C>(pw, pw, pw, occ, targets);
 }
 
 inline int pawn_moves(u64 pw, u64 occ, u64 targets, int c) {
@@ -515,7 +584,7 @@ template <int Opp>
 [[gnu::noinline]] inline int null_delta(const NullInfo& ni, u64 occ, u64 ours, u64 ft) {
     int d = 0;
     const u64 occ2 = occ ^ ft;
-    if (ft & ni.pawn_sq) d += pawn_moves_t<Opp>(ni.upawns, occ2, ours ^ ft) - ni.pawn_base;
+    if (ft & ni.pawn_sq) d += pawn_moves_3<Opp>(ni.pw_push, ni.pw_cl, ni.pw_cr, occ2, ours ^ ft) - ni.pawn_base;
     if (ft & ni.bray_sq) {
         for (int i = 0; i < ni.nb_rays; i++) {
             const NullRay& r = ni.ray[i];
@@ -533,120 +602,292 @@ template <int Opp>
     return d;
 }
 
-// Effect of vacating f alone. Sets joint_q and joint_c to the targets of quiet
-// moves and captures whose arrival may interact with it.
+// Combined effect of vacating bf across all settled quiet targets d and
+// capture targets c (whose arrival effects are still summed in arrive_q /
+// arrive_c): computes df * (popcount(d) + popcount(c)) plus exact pairwise
+// interactions for only the enemy sliders and pawns that actually touch bf.
 template <int Opp>
-[[gnu::noinline]] inline int null_vacate(const NullInfo& ni, u64 occ, u64 ours, u64 bf, u64& joint_q, u64& joint_c) {
-    int d = 0;
+[[gnu::noinline]] inline int null_vacate_interact(const NullInfo& ni, u64 occ, u64 bf, u64 d, u64 c) {
+    int df = 0, corr = 0;
     const int f = std::countr_zero(bf);
     const u64 occ2 = occ ^ bf;
-    u64 line = 0;
     if (bf & ni.bray_sq) {
         for (int i = 0; i < ni.nb_rays; i++) {
             const NullRay& r = ni.ray[i];
-            if (!(r.att & bf)) continue;
-            d += std::popcount(bishop_att(r.sq, occ2) & r.mask) - r.count;
-            line |= line_through[r.sq][f];
+            if (!(r.att & r.line & bf)) continue;
+            const u64 na = bishop_att(r.sq, occ2);
+            const u64 ext = beyond[r.sq][f] & na;
+            const u64 ext_m = ext & r.mask;
+            const int dr = std::popcount(ext_m);
+            if (dr) {
+                df += dr;
+                if (const u64 b = d & between[r.sq][f]) corr -= dr * std::popcount(b);
+                if (dr > 1) {
+                    if (u64 e = d & ext) {
+                        const auto& bey = beyond[r.sq];
+                        for (; e; e &= e - 1) corr -= std::popcount(ext_m & bey[std::countr_zero(e)]);
+                    }
+                }
+                if (c & bit(r.sq)) corr -= dr;
+            }
+            if (c & ext) corr++;
         }
     }
     if (bf & ni.rray_sq) {
         for (int i = ni.nb_rays; i < ni.nrays; i++) {
             const NullRay& r = ni.ray[i];
-            if (!(r.att & bf)) continue;
-            d += std::popcount(rook_att(r.sq, occ2) & r.mask) - r.count;
-            line |= line_through[r.sq][f];
+            if (!(r.att & r.line & bf)) continue;
+            const u64 na = rook_att(r.sq, occ2);
+            const u64 ext = beyond[r.sq][f] & na;
+            const u64 ext_m = ext & r.mask;
+            const int dr = std::popcount(ext_m);
+            if (dr) {
+                df += dr;
+                if (const u64 b = d & between[r.sq][f]) corr -= dr * std::popcount(b);
+                if (dr > 1) {
+                    if (u64 e = d & ext) {
+                        const auto& bey = beyond[r.sq];
+                        for (; e; e &= e - 1) corr -= std::popcount(ext_m & bey[std::countr_zero(e)]);
+                    }
+                }
+                if (c & bit(r.sq)) corr -= dr;
+            }
+            if (c & ext) corr++;
         }
     }
-    joint_q = joint_c = line;
     if (bf & ni.pawn_sq) {
-        d += pawn_moves_t<Opp>(ni.upawns, occ2, ours ^ bf) - ni.pawn_base;
-        const u64 file = FILE_A_BB << file_of(f);
-        joint_q |= file;
-        joint_c |= (file | ((file & ~FILE_A_BB) >> 1) | ((file & ~FILE_H_BB) << 1)) & ni.upawns;
+        u64 cap_pw;
+        if constexpr (Opp == WHITE) {
+            cap_pw = (((bf & ~FILE_H_BB) >> 7) & ni.pw_cl) | (((bf & ~FILE_A_BB) >> 9) & ni.pw_cr);
+        } else {
+            cap_pw = (((bf & ~FILE_H_BB) << 9) & ni.pw_cl) | (((bf & ~FILE_A_BB) << 7) & ni.pw_cr);
+        }
+        if (cap_pw) {
+            const int mult = (bf & ni.pn.last) ? 4 : 1;
+            df -= std::popcount(cap_pw) * mult;
+            if (const u64 hit = c & cap_pw) corr += std::popcount(hit) * mult;
+        }
+        if constexpr (Opp == WHITE) {
+            const u64 p1 = (bf >> 8) & ni.pw_push;
+            if (p1) {
+                int dp = (bf & ni.pn.last) ? 4 : 1;
+                if ((p1 & (RANK_1_BB << 8)) && !(occ & (bf << 8))) {
+                    dp++;
+                    if (d & (bf << 8)) corr--;
+                }
+                df += dp;
+                if (c & p1) corr -= dp;
+            } else if ((bf & (RANK_1_BB << 24)) && ((bf >> 8) & ni.pn.one)) {
+                df++;
+                if (d & (bf >> 8)) corr--;
+                if (c & (bf >> 16)) corr--;
+            }
+        } else {
+            const u64 p1 = (bf << 8) & ni.pw_push;
+            if (p1) {
+                int dp = (bf & ni.pn.last) ? 4 : 1;
+                if ((p1 & (RANK_1_BB << 48)) && !(occ & (bf >> 8))) {
+                    dp++;
+                    if (d & (bf >> 8)) corr--;
+                }
+                df += dp;
+                if (c & p1) corr -= dp;
+            } else if ((bf & (RANK_1_BB << 32)) && ((bf << 8) & ni.pn.one)) {
+                df++;
+                if (d & (bf << 8)) corr--;
+                if (c & (bf << 16)) corr--;
+            }
+        }
     }
-    return d;
+    return df * (std::popcount(d) + std::popcount(c)) + corr;
 }
 
-// Summed effect of a quiet arrival on each square of set.
-inline int null_arrive(const NullInfo& ni, const NullPawns& pn, u64 set) {
+// Summed effect of quiet arrivals across all bitplanes of arrive_q (union any_q).
+inline int null_arrive_all(const NullInfo& ni, const NullPawns& pn,
+                           const std::array<u64, 5>& aq, u64 any_q) {
     int d = 0;
-    if (set & ni.pawn_sq) {
-        d += std::popcount(set & pn.left) + std::popcount(set & pn.right) - std::popcount(set & (pn.one | pn.two)) -
-             std::popcount(set & pn.one_dbl);
-        if (const u64 s = set & pn.last) [[unlikely]]
-            d += 3 * (std::popcount(s & pn.left) + std::popcount(s & pn.right) - std::popcount(s & pn.one));
-    }
-    if (set & ni.bray_sq) {
-        for (int i = 0; i < ni.nb_rays; i++) {
-            const NullRay& r = ni.ray[i];
-            u64 t = set & r.att;
-            if (!t) continue;
-            const u64 m = r.att & r.mask;
-            const auto& bey = beyond[r.sq];
-            for (; t; t &= t - 1) d -= std::popcount(m & bey[std::countr_zero(t)]);
+    const u64 a0 = aq[0], a1 = aq[1];
+    const u64 hi = aq[2] | aq[3] | aq[4];
+    if (any_q & ni.pawn_sq) {
+        auto pawn_plane = [&](u64 set) -> int {
+            int pd = std::popcount(set & pn.left) + std::popcount(set & pn.right) -
+                     std::popcount(set & (pn.one | pn.two)) - std::popcount(set & pn.one_dbl);
+            if (const u64 s = set & pn.last) [[unlikely]]
+                pd += 3 * (std::popcount(s & pn.left) + std::popcount(s & pn.right) - std::popcount(s & pn.one));
+            return pd;
+        };
+        if (a0 & ni.pawn_sq) d += pawn_plane(a0);
+        if (a1 & ni.pawn_sq) d += pawn_plane(a1) << 1;
+        if (hi & ni.pawn_sq) [[unlikely]] {
+            for (int k = 2; k < 5; k++)
+                if (aq[k] & ni.pawn_sq) d += pawn_plane(aq[k]) << k;
         }
     }
-    if (set & ni.rray_sq) {
-        for (int i = ni.nb_rays; i < ni.nrays; i++) {
-            const NullRay& r = ni.ray[i];
-            u64 t = set & r.att;
-            if (!t) continue;
-            const u64 m = r.att & r.mask;
-            const auto& bey = beyond[r.sq];
-            for (; t; t &= t - 1) d -= std::popcount(m & bey[std::countr_zero(t)]);
+    auto do_rays = [&](int lo, int hi_idx) {
+        if (!hi) [[likely]] {
+            if (!a1) {
+                for (int i = lo; i < hi_idx; i++) {
+                    const NullRay& r = ni.ray[i];
+                    if (r.count <= 1) continue;
+                    const u64 m = r.att & r.mask;
+                    u64 t = a0 & m;
+                    if (!t) continue;
+                    const auto& bey = beyond[r.sq];
+                    for (; t; t &= t - 1) d -= std::popcount(m & bey[std::countr_zero(t)]);
+                }
+            } else {
+                for (int i = lo; i < hi_idx; i++) {
+                    const NullRay& r = ni.ray[i];
+                    if (r.count <= 1) continue;
+                    const u64 m = r.att & r.mask;
+                    u64 t = any_q & m;
+                    if (!t) continue;
+                    const auto& bey = beyond[r.sq];
+                    for (; t; t &= t - 1) {
+                        const int sq = std::countr_zero(t);
+                        const int mult = static_cast<int>(((a0 >> sq) & 1) | (((a1 >> sq) & 1) << 1));
+                        d -= std::popcount(m & bey[sq]) * mult;
+                    }
+                }
+            }
+        } else {
+            for (int i = lo; i < hi_idx; i++) {
+                const NullRay& r = ni.ray[i];
+                if (r.count <= 1) continue;
+                const u64 m = r.att & r.mask;
+                u64 t = any_q & m;
+                if (!t) continue;
+                const auto& bey = beyond[r.sq];
+                for (; t; t &= t - 1) {
+                    const int sq = std::countr_zero(t);
+                    const int mult = static_cast<int>(((a0 >> sq) & 1) | (((a1 >> sq) & 1) << 1) |
+                                                      (((aq[2] >> sq) & 1) << 2) |
+                                                      (((aq[3] >> sq) & 1) << 3) |
+                                                      (((aq[4] >> sq) & 1) << 4));
+                    d -= std::popcount(m & bey[sq]) * mult;
+                }
+            }
         }
-    }
+    };
+    if (any_q & ni.bray_sq) do_rays(0, ni.nb_rays);
+    if (any_q & ni.rray_sq) do_rays(ni.nb_rays, ni.nrays);
     return d;
 }
 
-// The same for a capture on each square of set (none pinned, none beside the king).
+// Summed effect of capture arrivals across all bitplanes of arrive_c (union any_c).
 template <int Opp>
-inline int null_arrive_capture(const NullInfo& ni, const NullPawns& pn, u64 occ, u64 ours, u64 set) {
+inline int null_arrive_capture_all(const NullInfo& ni, const NullPawns& pn, u64 occ, u64 ours,
+                                   const std::array<u64, 5>& ac, u64 any_c) {
     int d = 0;
-    if (set & ni.pawn_sq) {
-        d += std::popcount(set & pn.left) + std::popcount(set & pn.right);
-        if (const u64 s = set & pn.last) [[unlikely]]
-            d += 3 * (std::popcount(s & pn.left) + std::popcount(s & pn.right));
+    const u64 c0 = ac[0], c1 = ac[1];
+    const u64 hi = ac[2] | ac[3] | ac[4];
+    if (!(c1 | hi)) [[likely]] {
+        // Common case (~82% of nodes): every captured square has multiplicity 1.
+        if (c0 & ni.pawn_sq) {
+            d += std::popcount(c0 & pn.left) + std::popcount(c0 & pn.right);
+            if (const u64 s = c0 & pn.last) [[unlikely]]
+                d += 3 * (std::popcount(s & pn.left) + std::popcount(s & pn.right));
+        }
+        if ((c0 & ni.bray_sq) || (c0 & ni.bsliders)) {
+            for (int i = 0; i < ni.nb_rays; i++) {
+                const NullRay& r = ni.ray[i];
+                d += std::popcount(c0 & r.att & r.line);
+                if (c0 & bit(r.sq)) d -= r.count;
+            }
+        }
+        if ((c0 & ni.rray_sq) || (c0 & ni.rsliders)) {
+            for (int i = ni.nb_rays; i < ni.nrays; i++) {
+                const NullRay& r = ni.ray[i];
+                d += std::popcount(c0 & r.att & r.line);
+                if (c0 & bit(r.sq)) d -= r.count;
+            }
+        }
+        if (const u64 m = c0 & ni.pw_any)
+            d -= pawn_moves_3<Opp>(m & ni.pw_push, m & ni.pw_cl, m & ni.pw_cr, occ, ours);
+        for (u64 kn = ni.knights; kn; kn &= kn - 1) {
+            const int ksq = std::countr_zero(kn);
+            const u64 ka = knight_att[ksq];
+            d += std::popcount(c0 & ka);
+            if (c0 & bit(ksq)) d -= std::popcount(ka & ~ni.their);
+        }
+        return d;
     }
-    if ((set & ni.bray_sq) || (set & ni.bsliders)) {
-        for (int i = 0; i < ni.nb_rays; i++) {
+    if (any_c & ni.pawn_sq) {
+        auto pawn_plane = [&](u64 set) -> int {
+            int pd = std::popcount(set & pn.left) + std::popcount(set & pn.right);
+            if (const u64 s = set & pn.last) [[unlikely]]
+                pd += 3 * (std::popcount(s & pn.left) + std::popcount(s & pn.right));
+            return pd;
+        };
+        if (c0 & ni.pawn_sq) d += pawn_plane(c0);
+        if (c1 & ni.pawn_sq) d += pawn_plane(c1) << 1;
+        if (hi & ni.pawn_sq) [[unlikely]] {
+            for (int k = 2; k < 5; k++)
+                if (ac[k] & ni.pawn_sq) d += pawn_plane(ac[k]) << k;
+        }
+    }
+    auto sq_mult = [&](int sq) -> int {
+        int m = static_cast<int>(((c0 >> sq) & 1) | (((c1 >> sq) & 1) << 1));
+        if (hi) [[unlikely]]
+            m |= static_cast<int>((((ac[2] >> sq) & 1) << 2) | (((ac[3] >> sq) & 1) << 3) |
+                                  (((ac[4] >> sq) & 1) << 4));
+        return m;
+    };
+    auto do_rays = [&](int lo, int hi_idx) {
+        for (int i = lo; i < hi_idx; i++) {
             const NullRay& r = ni.ray[i];
-            d += std::popcount(set & r.att & r.line);
-            if (set & bit(r.sq)) d -= r.count;
+            const u64 def = r.att & r.line;
+            if (any_c & def) {
+                d += std::popcount(c0 & def) + (std::popcount(c1 & def) << 1);
+                if (hi) [[unlikely]] {
+                    for (int k = 2; k < 5; k++)
+                        if (ac[k]) d += std::popcount(ac[k] & def) << k;
+                }
+            }
+            if (any_c & bit(r.sq)) d -= r.count * sq_mult(r.sq);
+        }
+    };
+    if ((any_c & ni.bray_sq) || (any_c & ni.bsliders)) do_rays(0, ni.nb_rays);
+    if ((any_c & ni.rray_sq) || (any_c & ni.rsliders)) do_rays(ni.nb_rays, ni.nrays);
+    if (any_c & ni.pw_any) {
+        if (const u64 m = c0 & ni.pw_any)
+            d -= pawn_moves_3<Opp>(m & ni.pw_push, m & ni.pw_cl, m & ni.pw_cr, occ, ours);
+        if (const u64 m = c1 & ni.pw_any)
+            d -= pawn_moves_3<Opp>(m & ni.pw_push, m & ni.pw_cl, m & ni.pw_cr, occ, ours) << 1;
+        if (hi & ni.pw_any) [[unlikely]] {
+            for (int k = 2; k < 5; k++)
+                if (const u64 m = ac[k] & ni.pw_any)
+                    d -= pawn_moves_3<Opp>(m & ni.pw_push, m & ni.pw_cl, m & ni.pw_cr, occ, ours) << k;
         }
     }
-    if ((set & ni.rray_sq) || (set & ni.rsliders)) {
-        for (int i = ni.nb_rays; i < ni.nrays; i++) {
-            const NullRay& r = ni.ray[i];
-            d += std::popcount(set & r.att & r.line);
-            if (set & bit(r.sq)) d -= r.count;
+    for (u64 kn = ni.knights; kn; kn &= kn - 1) {
+        const int ksq = std::countr_zero(kn);
+        const u64 ka = knight_att[ksq];
+        if (any_c & ka) {
+            d += std::popcount(c0 & ka) + (std::popcount(c1 & ka) << 1);
+            if (hi) [[unlikely]] {
+                for (int k = 2; k < 5; k++)
+                    if (ac[k]) d += std::popcount(ac[k] & ka) << k;
+            }
         }
-    }
-    if (const u64 pw = set & ni.upawns) d -= pawn_moves_t<Opp>(pw, occ, ours);
-    if (ni.knights) {
-        for (u64 t = set; t; t &= t - 1) {
-            const int sq = std::countr_zero(t);
-            const u64 k = knight_att[sq];
-            d += std::popcount(k & ni.knights);
-            if (bit(sq) & ni.knights) d -= std::popcount(k & ~ni.their);
-        }
+        if (any_c & bit(ksq)) d -= std::popcount(ka & ~ni.their) * sq_mult(ksq);
     }
     return d;
 }
 
-// Change in the opponent's reply count from our capture f -> t of an
-// opponent piece of type xt (no promotion, no en passant).
+// Change in the opponent's reply count from our capture f -> t
+// (no promotion, no en passant).
 template <int Opp>
-[[gnu::noinline]] inline int null_capture_delta(const NullInfo& ni, u64 occ, u64 ours, u64 bf, u64 bt, int xt) {
+[[gnu::noinline]] inline int null_capture_delta(const NullInfo& ni, u64 occ, u64 ours, u64 bf, u64 bt) {
     const u64 occ2 = occ ^ bf, their2 = ni.their ^ bt;
     int d = 0;
     if (ni.knights) {
         const u64 k = knight_att[std::countr_zero(bt)];
         d = std::popcount(k & ni.knights);
-        if (xt == KNIGHT) d -= std::popcount(k & ~ni.their);
+        if (bt & ni.knights) d -= std::popcount(k & ~ni.their);
     }
-    if (((bf | bt) & ni.pawn_sq) || (bt & ni.upawns))
-        d += pawn_moves_t<Opp>(ni.upawns & ~bt, occ2, ours ^ bf ^ bt) - ni.pawn_base;
+    if (((bf | bt) & ni.pawn_sq) || (bt & ni.pw_any))
+        d += pawn_moves_3<Opp>(ni.pw_push & ~bt, ni.pw_cl & ~bt, ni.pw_cr & ~bt, occ2, ours ^ bf ^ bt) - ni.pawn_base;
     const u64 fb = bf | bt;
     if ((fb & ni.bray_sq) || (bt & ni.bsliders)) {
         for (int i = 0; i < ni.nb_rays; i++) {
@@ -680,59 +921,11 @@ template <int Us>
 int gen_legal_null(Pos& p, Move* out, const NullInfo& ni, u64 pinned, u64& quiet, std::int64_t& delta);
 
 // Number of legal moves for the side to move, without generating them.
-// count_legal_t<Us> does the same when the side to move Us is known.
 template <int Us>
 int count_legal_t(const Pos& p);
+#ifdef PERFT_KERNEL_NS
 int count_legal(const Pos& p);
-
-// ---------------------------------------------------------------------------
-// Transposition table (search.cpp)
-// ---------------------------------------------------------------------------
-
-// Node counts are cached for positions searched at depth >= TT_MIN_DEPTH: depth 2
-// in a table of its own (Bucket2 below), deeper ones in lockless 4-way buckets.
-// In both, a store replaces the entry with the smallest count.
-inline constexpr int TT_MIN_DEPTH = 2;
-inline constexpr u64 TT_NODE_MASK = (u64{1} << 56) - 1;
-
-// Entry: b = depth << 56 | nodes, a = key ^ b.
-struct HEntry {
-    u64 a = 0;
-    u64 b = 0;
-};
-
-// Four entries per bucket, one 64-byte cache line per probe.
-inline constexpr int TT_SLOTS = 4;
-struct alignas(64) Bucket {
-    HEntry slot[TT_SLOTS];
-};
-
-inline Bucket* htable = nullptr;     // null when the table is disabled (-H 0)
-inline std::size_t hbuckets = 0;     // number of buckets
-
-// Depth-2 nodes, the most numerous by far, have a table of their own with
-// 8-byte entries, eight per cache line: the low 40 bits of the key above
-// (count + 1) in 24 bits. A depth-2 count is below 2^24 (at most 218^2), and
-// (count + 1) keeps an empty slot from ever matching. The bucket index comes
-// from the key's high bits, so index and entry together check most of the key:
-// 40 bits plus log2(buckets), about 59 at the default size and all 64 from
-// 2^24 buckets (1 GiB) up.
-inline constexpr int TT2_SLOTS = 8;
-inline constexpr u64 TT2_COUNT_MASK = (u64{1} << 24) - 1;
-struct alignas(64) Bucket2 {
-    u64 e[TT2_SLOTS];
-};
-
-inline Bucket2* htable2 = nullptr;
-inline std::size_t hbuckets2 = 0;
-
-// Share of the -H budget, in percent, given to the depth-2 table.
-inline constexpr std::size_t TT2_SHARE = 75;
-
-// Allocate tables of about mb MiB in all (0 disables them). Returns false on allocation failure.
-bool hash_init(std::size_t mb);
-void hash_clear();
-void hash_free();
+#endif
 
 // Bucket index in [0, n) from the key's high bits (multiply-high).
 inline std::size_t bucket_index(u64 key, std::size_t n) {
@@ -743,10 +936,23 @@ inline std::size_t bucket_index(u64 key, std::size_t n) {
 inline Bucket& bucket_for(u64 key) { return htable[bucket_index(key, hbuckets)]; }
 inline Bucket2& bucket2_for(u64 key) { return htable2[bucket_index(key, hbuckets2)]; }
 
-inline bool tt2_probe(u64 key, u64& nodes) {
-    Bucket2& bk = bucket2_for(key);
+inline bool tt2_probe_bucket(Bucket2& bk, u64 key, u64& nodes) {
     const u64 tag = key << 24;
-#if defined(__AVX2__)
+#if defined(__AVX512F__)
+    const __m512i vtag = _mm512_set1_epi64(static_cast<long long>(tag));
+    const __m512i vmask = _mm512_set1_epi64(static_cast<long long>(~TT2_COUNT_MASK));
+    const __m512i v = _mm512_load_si512(reinterpret_cast<const void*>(&bk.e[0]));
+    unsigned mask = static_cast<unsigned>(_mm512_cmpeq_epi64_mask(_mm512_and_si512(v, vmask), vtag));
+    for (; mask; mask &= mask - 1) {
+        const u64 val = std::atomic_ref<u64>(bk.e[std::countr_zero(mask)]).load(std::memory_order_relaxed);
+        const u64 d = (val ^ tag) - 1;
+        if (d < TT2_COUNT_MASK) {
+            nodes = d;
+            return true;
+        }
+    }
+    return false;
+#elif defined(__AVX2__)
     const __m256i vtag = _mm256_set1_epi64x(static_cast<long long>(tag));
     const __m256i vmask = _mm256_set1_epi64x(static_cast<long long>(~TT2_COUNT_MASK));
     const __m256i v0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(&bk.e[0]));
@@ -777,31 +983,36 @@ inline bool tt2_probe(u64 key, u64& nodes) {
 #endif
 }
 
-inline void tt2_store(u64 key, u64 nodes) {
+inline bool tt2_probe(u64 key, u64& nodes) { return tt2_probe_bucket(bucket2_for(key), key, nodes); }
+
+inline void tt2_store_bucket(Bucket2& bk, u64 key, u64 nodes) {
     if (nodes >= TT2_COUNT_MASK) return;
-    Bucket2& bk = bucket2_for(key);
+    const u64 tag = key << 24;
     const u64 nc = nodes + 1;
-    // Fill an empty slot if present, else replace the smallest entry if larger.
+    // Skip if already present (concurrent MT store), else fill an empty slot or replace smallest.
     int victim = 0;
     u64 least = ~u64{0};
     for (int i = 0; i < TT2_SLOTS; i++) {
-        const u64 c = std::atomic_ref<u64>(bk.e[i]).load(std::memory_order_relaxed) & TT2_COUNT_MASK;
+        const u64 v = std::atomic_ref<u64>(bk.e[i]).load(std::memory_order_relaxed);
+        const u64 c = v & TT2_COUNT_MASK;
         if (c == 0) {
             victim = i;
             least = 0;
             break;
         }
+        if ((v & ~TT2_COUNT_MASK) == tag) return;
         if (c < least) {
             least = c;
             victim = i;
         }
     }
     if (nc <= least) return;
-    std::atomic_ref<u64>(bk.e[victim]).store((key << 24) | nc, std::memory_order_relaxed);
+    std::atomic_ref<u64>(bk.e[victim]).store(tag | nc, std::memory_order_relaxed);
 }
 
-inline bool tt_probe(u64 key, int depth, u64& nodes) {
-    Bucket& bk = bucket_for(key);
+inline void tt2_store(u64 key, u64 nodes) { tt2_store_bucket(bucket2_for(key), key, nodes); }
+
+inline bool tt_probe_bucket(Bucket& bk, u64 key, int depth, u64& nodes) {
     for (HEntry& e : bk.slot) {
         const u64 b = std::atomic_ref<u64>(e.b).load(std::memory_order_relaxed);
         const u64 a = std::atomic_ref<u64>(e.a).load(std::memory_order_relaxed);
@@ -813,11 +1024,12 @@ inline bool tt_probe(u64 key, int depth, u64& nodes) {
     return false;
 }
 
-inline void tt_store(u64 key, int depth, u64 nodes) {
+inline bool tt_probe(u64 key, int depth, u64& nodes) { return tt_probe_bucket(bucket_for(key), key, depth, nodes); }
+
+inline void tt_store_bucket(Bucket& bk, u64 key, int depth, u64 nodes) {
     if (nodes > TT_NODE_MASK) return;
-    Bucket& bk = bucket_for(key);
     const u64 b = (static_cast<u64>(depth) << 56) | nodes;
-    // Fill an empty slot if present, else replace the smallest subtree if larger.
+    // Skip if already present, else fill an empty slot or replace the smallest subtree.
     int victim = 0;
     u64 least = ~u64{0};
     for (int i = 0; i < TT_SLOTS; i++) {
@@ -827,6 +1039,8 @@ inline void tt_store(u64 key, int depth, u64 nodes) {
             least = 0;
             break;
         }
+        const u64 ai = std::atomic_ref<u64>(bk.slot[i].a).load(std::memory_order_relaxed);
+        if ((ai ^ bi) == key && static_cast<int>(bi >> 56) == depth) return;
         const u64 cnt = bi & TT_NODE_MASK;
         if (cnt < least) {
             least = cnt;
@@ -838,33 +1052,13 @@ inline void tt_store(u64 key, int depth, u64 nodes) {
     std::atomic_ref<u64>(bk.slot[victim].a).store(key ^ b, std::memory_order_relaxed);
 }
 
-// ---------------------------------------------------------------------------
-// Perft (search.cpp)
-// ---------------------------------------------------------------------------
+inline void tt_store(u64 key, int depth, u64 nodes) { tt_store_bucket(bucket_for(key), key, depth, nodes); }
 
-// Single-threaded node count. Uses the transposition table when it is enabled.
+#ifdef PERFT_KERNEL_NS
 u64 perft(Pos& p, int depth);
-
-// Node count that uses up to g_threads threads for depth >= 4.
 u64 perft_root(Pos& root, int depth);
-
-// Print the node count under each root move ("divide") and return the total.
 u64 divide(Pos& p, int depth);
-
-// Monotonic time in seconds.
-double now();
-
-// ---------------------------------------------------------------------------
-// Checks and reports (check.cpp)
-// ---------------------------------------------------------------------------
-
-// Check the built-in positions up to max_depth (--suite). Returns 0 if all pass.
-int run_suite(int max_depth);
-
-// Time all built-in positions at one depth (--bench). Returns 0 if counts pass.
-int run_bench(int depth);
-
-// Check every position in a file against its listed counts (-F). Returns 0 if all pass.
-int run_file(const std::string& path, int max_depth);
+}  // namespace PERFT_KERNEL_NS
+#endif
 
 }  // namespace perft

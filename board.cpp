@@ -3,8 +3,16 @@
 
 #include "perft.h"
 
+#include <algorithm>
+#include <chrono>
 #include <cstdlib>
+#include <cstring>
+#include <new>
 #include <span>
+
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 
 namespace perft {
 
@@ -289,11 +297,37 @@ void init_magics() {
     fill_magics(rook_magic, rook_table, ROOK_DIRS, ROOK_MAGICS);
     fill_magics(bishop_magic, bishop_table, BISHOP_DIRS, BISHOP_MAGICS);
 }
+
+#if defined(RUNTIME_DISPATCH)
+// Software PEXT used once during startup table initialization so board.cpp
+// does not need BMI2 instructions in a portable multi-ISA binary.
+constexpr u64 pext_soft(u64 val, u64 mask) {
+    u64 res = 0, out = 1;
+    for (u64 m = mask; m; m &= m - 1, out <<= 1)
+        if (val & (m & -m)) res |= out;
+    return res;
+}
+
+void fill_pext(std::array<PextMagic, 64>& mg, std::span<u64> table, const Dirs& dirs) {
+    std::size_t used = 0;
+    for (int sq = 0; sq < 64; sq++) {
+        const u64 mask = relevant_mask(sq, dirs);
+        mg[sq].mask = mask;
+        mg[sq].attacks = table.data() + used;
+        u64 occ = 0;
+        do {
+            table[used + pext_soft(occ, mask)] = ray_attacks(sq, occ, dirs);
+            occ = (occ - mask) & mask;
+        } while (occ);
+        used += std::size_t{1} << std::popcount(mask);
+    }
+}
+#endif
 #else
 // PEXT variant: the table index is the occupancy bits under the mask, gathered
 // into the low bits by _pext_u64. Each square still gets 2^popcount(mask)
 // entries, so the table layout and sizes match the magic build.
-void fill_pext(std::array<Magic, 64>& mg, std::span<u64> table, const Dirs& dirs) {
+void fill_pext(std::array<PextMagic, 64>& mg, std::span<u64> table, const Dirs& dirs) {
     std::size_t used = 0;
     for (int sq = 0; sq < 64; sq++) {
         const u64 mask = relevant_mask(sq, dirs);
@@ -309,12 +343,80 @@ void fill_pext(std::array<Magic, 64>& mg, std::span<u64> table, const Dirs& dirs
 }
 
 void init_magics() {
-    fill_pext(rook_magic, rook_table, ROOK_DIRS);
-    fill_pext(bishop_magic, bishop_table, BISHOP_DIRS);
+    fill_pext(rook_pext, rook_table, ROOK_DIRS);
+    fill_pext(bishop_pext, bishop_table, BISHOP_DIRS);
 }
 #endif
 
+#if defined(__linux__)
+constexpr std::size_t HUGE_PAGE = std::size_t{2} << 20;
+#endif
+
+template <class T>
+T* table_alloc(std::size_t bytes) {
+#if defined(__linux__)
+    void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) return nullptr;
+    if (bytes >= HUGE_PAGE) madvise(p, bytes, MADV_HUGEPAGE);
+    // Pre-fault pages after MADV_HUGEPAGE so multi-threaded searches do not
+    // serialize on kernel mmap_lock page faults during timed runs.
+    auto* raw = static_cast<volatile char*>(p);
+    for (std::size_t off = 0; off < bytes; off += 4096) raw[off] = 0;
+    return static_cast<T*>(p);
+#else
+    void* p = ::operator new(bytes, std::align_val_t{64}, std::nothrow);
+    if (p) std::memset(p, 0, bytes);
+    return static_cast<T*>(p);
+#endif
+}
+
+void table_free(void* p, std::size_t bytes) {
+#if defined(__linux__)
+    munmap(p, bytes);
+#else
+    (void)bytes;
+    ::operator delete(p, std::align_val_t{64});
+#endif
+}
+
 }  // namespace
+
+bool hash_init(std::size_t mb) {
+    hash_free();
+    if (mb == 0) return true;
+
+    const std::size_t bytes = mb << 20;
+    const std::size_t n2 = std::max<std::size_t>(1, bytes / 100 * TT2_SHARE / sizeof(Bucket2));
+    const std::size_t n1 = std::max<std::size_t>(1, (bytes - n2 * sizeof(Bucket2)) / sizeof(Bucket));
+    htable = table_alloc<Bucket>(n1 * sizeof(Bucket));
+    htable2 = table_alloc<Bucket2>(n2 * sizeof(Bucket2));
+    hbuckets = n1;
+    hbuckets2 = n2;
+    if (!htable || !htable2) {
+        hash_free();
+        return false;
+    }
+    return true;
+}
+
+void hash_clear() {
+    if (htable) std::memset(static_cast<void*>(htable), 0, hbuckets * sizeof(Bucket));
+    if (htable2) std::memset(static_cast<void*>(htable2), 0, hbuckets2 * sizeof(Bucket2));
+}
+
+void hash_free() {
+    if (htable) table_free(htable, hbuckets * sizeof(Bucket));
+    if (htable2) table_free(htable2, hbuckets2 * sizeof(Bucket2));
+    htable = nullptr;
+    htable2 = nullptr;
+    hbuckets = 0;
+    hbuckets2 = 0;
+}
+
+double now() {
+    using clock = std::chrono::steady_clock;
+    return std::chrono::duration<double>(clock::now().time_since_epoch()).count();
+}
 
 void init_tables() {
     u64 seed = 0x0123456789ABCDEFULL;
@@ -329,16 +431,26 @@ void init_tables() {
 
     for (auto& row : zob_piece)
         for (auto& z : row) z = splitmix64(seed);
+    zob_piece[EMPTY].fill(0);   // allows branchless k ^= zob_piece[cap][to]
     for (auto& z : zob_castle) z = splitmix64(seed);
     for (auto& z : zob_ep) z = splitmix64(seed);
     zob_side = splitmix64(seed);
 
     init_leapers();
     init_lines();
+#if defined(RUNTIME_DISPATCH)
+    if (active_isa_uses_pext()) {
+        fill_pext(rook_pext, rook_table, ROOK_DIRS);
+        fill_pext(bishop_pext, bishop_table, BISHOP_DIRS);
+    } else {
+        init_magics();
+    }
+#else
     init_magics();
+#endif
     for (int s = 0; s < 64; s++) {
-        rook_ray[s] = rook_att(s, 0);
-        bishop_ray[s] = bishop_att(s, 0);
+        rook_ray[s] = ray_attacks(s, 0, ROOK_DIRS);
+        bishop_ray[s] = ray_attacks(s, 0, BISHOP_DIRS);
     }
     for (int k = 0; k < 64; k++) {
         u64 ring = king_att[k];

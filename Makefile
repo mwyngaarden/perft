@@ -41,6 +41,14 @@ else
 NO_PLT  :=
 endif
 
+# -fipa-pta (GCC only) proves non-aliasing across Pos, NullInfo, Move*, and global
+# lookup tables, avoiding redundant reloads in the depth-2 hot loops.
+ifeq ($(findstring clang,$(shell $(CXX) --version 2>/dev/null)),)
+IPA_PTA := -fipa-pta
+else
+IPA_PTA :=
+endif
+
 # Generic x86-64 / ARM code by default, so the binary runs on any CPU of that
 # architecture. NATIVE=1 tunes for the machine doing the build. On x86-64 the
 # generic build still enables POPCNT (every x86-64 CPU since 2008 has it):
@@ -61,11 +69,12 @@ NATIVE_BUILD := 1
 ARCH    := -march=native -mtune=native
 else ifneq ($(findstring x86_64,$(TARGET_ARCH)),)
 ARCH    := -mpopcnt
+DISPATCH_BUILD := 1
 else
 ARCH    :=
 endif
 
-OPT     ?= -O3 -flto $(NO_PLT) -fomit-frame-pointer -DNDEBUG $(ARCH)
+OPT     ?= -O3 -flto=auto $(IPA_PTA) $(NO_PLT) -fomit-frame-pointer -DNDEBUG $(ARCH)
 
 CXXFLAGS += $(STD) $(WARN) $(OPT) $(PTHREAD)
 LDFLAGS  += $(OPT) $(PTHREAD) $(STATIC)
@@ -75,12 +84,27 @@ PEXT_TARGET := perft-pext$(EXE)
 HQ_TARGET   := perft-hq$(EXE)
 
 # Sources, one object each. Header dependencies are tracked automatically (-MMD).
-SRCS := main.cpp board.cpp movegen.cpp search.cpp check.cpp
+SRCS          := main.cpp board.cpp movegen.cpp search.cpp check.cpp
+DISPATCH_BASE := main.cpp board.cpp check.cpp dispatch.cpp
 
 OBJDIR      ?= build
 PEXT_OBJDIR ?= build/pext
 HQ_OBJDIR   ?= build/hq
-OBJS        := $(addprefix $(OBJDIR)/,$(SRCS:.cpp=.o))
+
+ifdef DISPATCH_BUILD
+DISP_FLAGS     := -DRUNTIME_DISPATCH
+K_GEN_FLAGS    := -DRUNTIME_DISPATCH -DPERFT_KERNEL_NS=isa_generic
+K_AVX2_FLAGS   := -DRUNTIME_DISPATCH -DPERFT_KERNEL_NS=isa_avx2 -mavx2 -mbmi -mlzcnt -mpopcnt
+K_PEXT_FLAGS   := -DRUNTIME_DISPATCH -DPERFT_KERNEL_NS=isa_avx2_pext -DUSE_PEXT -mavx2 -mbmi -mbmi2 -mlzcnt -mpopcnt
+K_AVX512_FLAGS := -DRUNTIME_DISPATCH -DPERFT_KERNEL_NS=isa_avx512_pext -DUSE_PEXT -mavx512f -mavx512vl -mavx512bw -mavx2 -mbmi -mbmi2 -mlzcnt -mpopcnt
+OBJS := $(addprefix $(OBJDIR)/,$(DISPATCH_BASE:.cpp=.o)) \
+        $(OBJDIR)/kernel_generic.o $(OBJDIR)/kernel_avx2.o \
+        $(OBJDIR)/kernel_avx2_pext.o $(OBJDIR)/kernel_avx512_pext.o
+else
+DISP_FLAGS :=
+OBJS := $(addprefix $(OBJDIR)/,$(SRCS:.cpp=.o))
+endif
+
 PEXT_OBJS   := $(addprefix $(PEXT_OBJDIR)/,$(SRCS:.cpp=.o))
 HQ_OBJS     := $(addprefix $(HQ_OBJDIR)/,$(SRCS:.cpp=.o))
 
@@ -103,9 +127,8 @@ HQ_FLAGS := -DUSE_HQ
 
 # Training workload for profile-guided optimisation. Override with e.g.
 # `make pgo PGO_ARGS="--suite 5"`. The build also trains on plain, hashed and
-# threaded runs, so every hot path is profiled (the counters are updated
-# atomically for the threaded run).
-PGO_ARGS ?= --suite 4
+# threaded runs across diverse positions so every hot path is profiled.
+PGO_ARGS ?= --bench 5 -H 0
 
 # Cross-compiler for `make mingw`.
 MINGW_CXX ?= x86_64-w64-mingw32-g++
@@ -115,9 +138,31 @@ MINGW_CXX ?= x86_64-w64-mingw32-g++
 all: $(TARGET)
 
 # Objects. The PEXT and HQ variants live in their own directories and get the extra flags.
+ifdef DISPATCH_BUILD
+$(OBJDIR)/%.o: %.cpp perft.h
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(DISP_FLAGS) -MMD -MP -c $< -o $@
+
+$(OBJDIR)/kernel_generic.o: kernel_unit.cpp movegen.cpp search.cpp perft.h
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(K_GEN_FLAGS) -MMD -MP -c $< -o $@
+
+$(OBJDIR)/kernel_avx2.o: kernel_unit.cpp movegen.cpp search.cpp perft.h
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(K_AVX2_FLAGS) -MMD -MP -c $< -o $@
+
+$(OBJDIR)/kernel_avx2_pext.o: kernel_unit.cpp movegen.cpp search.cpp perft.h
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(K_PEXT_FLAGS) -MMD -MP -c $< -o $@
+
+$(OBJDIR)/kernel_avx512_pext.o: kernel_unit.cpp movegen.cpp search.cpp perft.h
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(K_AVX512_FLAGS) -MMD -MP -c $< -o $@
+else
 $(OBJDIR)/%.o: %.cpp perft.h
 	@mkdir -p $(@D)
 	$(CXX) $(CXXFLAGS) -MMD -MP -c $< -o $@
+endif
 
 $(PEXT_OBJDIR)/%.o: %.cpp perft.h
 	@mkdir -p $(@D)
@@ -189,10 +234,6 @@ test-hq: $(HQ_TARGET)
 
 # Profile-guided optimisation (GCC). Arguments to pgo_build:
 #   1: final binary   2: extra compile flags   3: work directory
-# Steps: compile every source with profile generation, run the instrumented
-# binary on a training workload (this writes one .gcda file per object), then
-# recompile every source against that profile and link. Each source is compiled
-# on its own so that the profile file names match between the two passes.
 define pgo_build
 rm -rf $(3)
 mkdir -p $(3)
@@ -201,7 +242,8 @@ for s in $(SRCS); do \
 done
 $(CXX) $(CXXFLAGS) $(2) -fprofile-generate -o $(3)/perft_gen$(EXE) $(addprefix $(3)/,$(SRCS:.cpp=.o)) $(LDFLAGS)
 ./$(3)/perft_gen$(EXE) $(PGO_ARGS)
-./$(3)/perft_gen$(EXE) -d 5 -H 0
+./$(3)/perft_gen$(EXE) --bench 5 -H 64
+./$(3)/perft_gen$(EXE) --bench 5 -t 4 -H 64
 ./$(3)/perft_gen$(EXE) -d 6 -H 256
 ./$(3)/perft_gen$(EXE) -d 6 -t 4 -H 256
 for s in $(SRCS); do \
@@ -211,9 +253,45 @@ $(CXX) $(CXXFLAGS) $(2) -fprofile-use -o $(1) $(addprefix $(3)/,$(SRCS:.cpp=.o))
 @echo "PGO build complete: ./$(1)"
 endef
 
+define pgo_build_dispatch
+rm -rf $(2)
+mkdir -p $(2)
+for s in $(DISPATCH_BASE); do \
+  $(CXX) $(CXXFLAGS) $(DISP_FLAGS) -fprofile-generate -fprofile-update=atomic -c $$s -o $(2)/$${s%.cpp}.o || exit 1; \
+done
+$(CXX) $(CXXFLAGS) $(K_GEN_FLAGS) -fprofile-generate -fprofile-update=atomic -c kernel_unit.cpp -o $(2)/kernel_generic.o
+$(CXX) $(CXXFLAGS) $(K_AVX2_FLAGS) -fprofile-generate -fprofile-update=atomic -c kernel_unit.cpp -o $(2)/kernel_avx2.o
+$(CXX) $(CXXFLAGS) $(K_PEXT_FLAGS) -fprofile-generate -fprofile-update=atomic -c kernel_unit.cpp -o $(2)/kernel_avx2_pext.o
+$(CXX) $(CXXFLAGS) $(K_AVX512_FLAGS) -fprofile-generate -fprofile-update=atomic -c kernel_unit.cpp -o $(2)/kernel_avx512_pext.o
+$(CXX) $(CXXFLAGS) -fprofile-generate -o $(2)/perft_gen$(EXE) $(addprefix $(2)/,$(DISPATCH_BASE:.cpp=.o) kernel_generic.o kernel_avx2.o kernel_avx2_pext.o kernel_avx512_pext.o) $(LDFLAGS)
+./$(2)/perft_gen$(EXE) $(PGO_ARGS)
+./$(2)/perft_gen$(EXE) --bench 5 -H 64
+./$(2)/perft_gen$(EXE) --bench 5 -t 4 -H 64
+./$(2)/perft_gen$(EXE) -d 6 -H 256
+./$(2)/perft_gen$(EXE) -d 6 -t 4 -H 256
+PERFT_ISA=generic ./$(2)/perft_gen$(EXE) --bench 5 -H 0
+PERFT_ISA=generic ./$(2)/perft_gen$(EXE) --bench 5 -H 64
+PERFT_ISA=avx2 ./$(2)/perft_gen$(EXE) --bench 5 -H 0
+PERFT_ISA=avx2 ./$(2)/perft_gen$(EXE) --bench 5 -H 64
+for s in $(DISPATCH_BASE); do \
+  $(CXX) $(CXXFLAGS) $(DISP_FLAGS) -fprofile-use -fprofile-partial-training -Wno-missing-profile -c $$s -o $(2)/$${s%.cpp}.o || exit 1; \
+done
+$(CXX) $(CXXFLAGS) $(K_GEN_FLAGS) -fprofile-use -fprofile-partial-training -Wno-missing-profile -c kernel_unit.cpp -o $(2)/kernel_generic.o
+$(CXX) $(CXXFLAGS) $(K_AVX2_FLAGS) -fprofile-use -fprofile-partial-training -Wno-missing-profile -c kernel_unit.cpp -o $(2)/kernel_avx2.o
+$(CXX) $(CXXFLAGS) $(K_PEXT_FLAGS) -fprofile-use -fprofile-partial-training -Wno-missing-profile -c kernel_unit.cpp -o $(2)/kernel_avx2_pext.o
+$(CXX) $(CXXFLAGS) $(K_AVX512_FLAGS) -fprofile-use -fprofile-partial-training -Wno-missing-profile -c kernel_unit.cpp -o $(2)/kernel_avx512_pext.o
+$(CXX) $(CXXFLAGS) -fprofile-use -o $(1) $(addprefix $(2)/,$(DISPATCH_BASE:.cpp=.o) kernel_generic.o kernel_avx2.o kernel_avx2_pext.o kernel_avx512_pext.o) $(LDFLAGS)
+@echo "PGO build complete: ./$(1)"
+endef
+
 # Each PGO build has its own work directory, so the variants never share profiles.
+ifdef DISPATCH_BUILD
+pgo:
+	$(call pgo_build_dispatch,$(TARGET),$(OBJDIR)/pgo)
+else
 pgo:
 	$(call pgo_build,$(TARGET),,$(OBJDIR)/pgo)
+endif
 
 # PGO-optimised PEXT build (needs a BMI2 CPU to run the training workload).
 pgo-pext:

@@ -5,89 +5,16 @@
 
 #include <algorithm>
 #include <cstdio>
-#include <cstring>
-#include <chrono>
 #include <cstdint>
-#include <new>
 #include <numeric>
 #include <string>
 #include <system_error>
 #include <thread>
 
-#if defined(__linux__)
-#include <sys/mman.h>
-#endif
-
 namespace perft {
-
-// ---------------------------------------------------------------------------
-// Transposition table
-// ---------------------------------------------------------------------------
-
-namespace {
-
-// Large tables are backed by 2 MiB pages where the OS offers them: a probe is
-// a random access, and with 4 KiB pages nearly every probe also misses the TLB.
-#if defined(__linux__)
-constexpr std::size_t HUGE_PAGE = std::size_t{2} << 20;
+#ifdef PERFT_KERNEL_NS
+namespace PERFT_KERNEL_NS {
 #endif
-
-template <class T>
-T* table_alloc(std::size_t bytes) {
-#if defined(__linux__)
-    void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (p == MAP_FAILED) return nullptr;
-    if (bytes >= HUGE_PAGE) madvise(p, bytes, MADV_HUGEPAGE);
-    return static_cast<T*>(p);   // mmap memory is already zeroed
-#else
-    void* p = ::operator new(bytes, std::align_val_t{64}, std::nothrow);
-    if (p) std::memset(p, 0, bytes);
-    return static_cast<T*>(p);
-#endif
-}
-
-void table_free(void* p, std::size_t bytes) {
-#if defined(__linux__)
-    munmap(p, bytes);
-#else
-    (void)bytes;
-    ::operator delete(p, std::align_val_t{64});
-#endif
-}
-
-}  // namespace
-
-bool hash_init(std::size_t mb) {
-    hash_free();
-    if (mb == 0) return true;
-
-    const std::size_t bytes = mb << 20;
-    const std::size_t n2 = std::max<std::size_t>(1, bytes / 100 * TT2_SHARE / sizeof(Bucket2));
-    const std::size_t n1 = std::max<std::size_t>(1, (bytes - n2 * sizeof(Bucket2)) / sizeof(Bucket));
-    htable = table_alloc<Bucket>(n1 * sizeof(Bucket));
-    htable2 = table_alloc<Bucket2>(n2 * sizeof(Bucket2));
-    hbuckets = n1;
-    hbuckets2 = n2;
-    if (!htable || !htable2) {
-        hash_free();
-        return false;
-    }
-    return true;
-}
-
-void hash_clear() {
-    if (htable) std::memset(static_cast<void*>(htable), 0, hbuckets * sizeof(Bucket));
-    if (htable2) std::memset(static_cast<void*>(htable2), 0, hbuckets2 * sizeof(Bucket2));
-}
-
-void hash_free() {
-    if (htable) table_free(htable, hbuckets * sizeof(Bucket));
-    if (htable2) table_free(htable2, hbuckets2 * sizeof(Bucket2));
-    htable = nullptr;
-    htable2 = nullptr;
-    hbuckets = 0;
-    hbuckets2 = 0;
-}
 
 // ---------------------------------------------------------------------------
 // Single-threaded perft
@@ -236,11 +163,21 @@ template <int Us>
     const u64 occ_nk = occ ^ bit(K);
     const u64 myBQ = my[BISHOP] | my[QUEEN], myRQ = my[ROOK] | my[QUEEN];
 
-    // Enemy pieces pinned by our sliders (opp cannot be in check on a legal board).
-    u64 epinned = 0;
+    // Enemy pieces pinned by our sliders, plus kblock and kblock_unpin in one pass
+    // (opp cannot be in check on a legal board).
+    u64 epinned = 0, kblock = 0, kblock_unpin = 0;
     for (u64 sn = (myBQ & bishop_ray[K]) | (myRQ & rook_ray[K]); sn; sn &= sn - 1) {
-        const u64 btw = between[K][std::countr_zero(sn)] & occ;
-        if (btw && !(btw & (btw - 1))) epinned |= btw & theirs;
+        const u64 btw = between[K][std::countr_zero(sn)];
+        const u64 b = btw & occ;
+        if (!(b & (b - 1))) {
+            if (b & ours) kblock |= b;
+            else {
+                epinned |= b;
+                kblock_unpin |= btw & ~occ;
+            }
+        } else if (std::popcount(b) == 2 && (b & ours) && (b & theirs)) {
+            kblock |= b & ours;
+        }
     }
 
     // King ring: the king square and the neighbours the king could step to or
@@ -259,9 +196,10 @@ template <int Us>
     }
     const u64 ring_nk = ring ^ bit(K);
 
-    // Our attacks near the enemy king (with K lifted), tracking >=1 and >=2 attackers.
-    // Skipped completely when ring_nk == 0 (opp king boxed in with no castling path).
+    // Our attacks near the enemy king (with K lifted), tracking >=1 and >=2 attackers,
+    // plus which of our sliders attack ring_nk (to avoid redundant ray scans below).
     u64 att1 = 0, att2 = 0, king_safe = 0, ck_mask = 0, cq_mask = 0;
+    u64 bq_ring_att = 0, rq_ring_att = 0;
     int cnt = 0;
     if (ring_nk) {
         att1 = king_att[p.ksq[side]];
@@ -279,8 +217,18 @@ template <int Us>
         }
         for (u64 bb = my[KNIGHT] & zone_knight[K]; bb; bb &= bb - 1) add_att(knight_att[std::countr_zero(bb)]);
         // opp is not in check, so occ_nk == occ for all of our sliders.
-        for (u64 bb = myRQ & zone_rook[K]; bb; bb &= bb - 1) add_att(rook_att(std::countr_zero(bb), occ));
-        for (u64 bb = myBQ & zone_bishop[K]; bb; bb &= bb - 1) add_att(bishop_att(std::countr_zero(bb), occ));
+        for (u64 bb = myRQ & zone_rook[K]; bb; bb &= bb - 1) {
+            const int sq = std::countr_zero(bb);
+            const u64 a = rook_att(sq, occ);
+            add_att(a);
+            if (a & ring_nk) rq_ring_att |= bit(sq);
+        }
+        for (u64 bb = myBQ & zone_bishop[K]; bb; bb &= bb - 1) {
+            const int sq = std::countr_zero(bb);
+            const u64 a = bishop_att(sq, occ);
+            add_att(a);
+            if (a & ring_nk) bq_ring_att |= bit(sq);
+        }
 
         king_safe = king_att[K] & ~theirs & ~att1;
         cnt = std::popcount(king_safe);
@@ -343,35 +291,65 @@ template <int Us>
     ni.bsliders = en[BISHOP] | en[QUEEN];
     ni.rsliders = en[ROOK] | en[QUEEN];
 
-    // Captures are never settled next to the king (it could take back), on a
-    // pinned piece, or on a corner rook that still carries a castling right.
-    ni.cap_bad = king_att[K] | epinned;
+    // Captures are never settled in the plain delta path next to the king (it
+    // could take back) or on a corner rook that still carries a castling right.
+    // Captures on epinned pieces (including pinned pawns) are settled directly;
+    // captures next to the king are settled in settle_king_fast / settle_pawn_rem.
+    u64 cap_hard = 0;
     if (orights) {
-        if (orights & (opp == WHITE ? CR_WK : CR_BK)) ni.cap_bad |= bit(obase + 7);
-        if (orights & (opp == WHITE ? CR_WQ : CR_BQ)) ni.cap_bad |= bit(obase);
+        if (orights & (opp == WHITE ? CR_WK : CR_BK)) cap_hard |= bit(obase + 7);
+        if (orights & (opp == WHITE ? CR_WQ : CR_BQ)) cap_hard |= bit(obase);
     }
+    ni.cap_hard = cap_hard;
+    ni.cap_bad = king_att[K] | cap_hard;
 
-    // Opponent's unpinned pawns: moves, arrival info, and dependency squares in one pass.
-    const u64 upawns = en[PAWN] & ~epinned;
-    ni.upawns = upawns;
+    // Opponent's pawns (both unpinned and pinned): pinned pawns are split into
+    // file-pinned (push only), left-diag-pinned (left capture only), and
+    // right-diag-pinned (right capture only), so all opponent pawns are handled
+    // uniformly set-wise.
+    u64 pw_push = en[PAWN] & ~epinned;
+    u64 pw_cl = pw_push, pw_cr = pw_push;
+    if (const u64 ppw = en[PAWN] & epinned) [[unlikely]] {
+        const int kf = file_of(K), kr = rank_of(K);
+        for (u64 bb = ppw; bb; bb &= bb - 1) {
+            const int psq = std::countr_zero(bb);
+            const int df = file_of(psq) - kf, dr = rank_of(psq) - kr;
+            const u64 pb = bit(psq);
+            if (df == 0) pw_push |= pb;
+            else if (dr != 0) {
+                if constexpr (opp == WHITE) {
+                    if (df == -dr) pw_cl |= pb;
+                    else pw_cr |= pb;
+                } else {
+                    if (df == dr) pw_cl |= pb;
+                    else pw_cr |= pb;
+                }
+            }
+        }
+    }
+    ni.pw_push = pw_push;
+    ni.pw_cl = pw_cl;
+    ni.pw_cr = pw_cr;
+    ni.pw_any = pw_push | pw_cl | pw_cr;
+
     u64 push1, one, two, pl, pr, last, free_sq;
     if constexpr (opp == WHITE) {
-        push1 = upawns << 8;
+        push1 = pw_push << 8;
         one = push1 & ~occ;
         const u64 push2 = (one & (RANK_1_BB << 16)) << 8;
         two = push2 & ~occ;
-        pl = (upawns & ~FILE_A_BB) << 7;
-        pr = (upawns & ~FILE_H_BB) << 9;
+        pl = (pw_cl & ~FILE_A_BB) << 7;
+        pr = (pw_cr & ~FILE_H_BB) << 9;
         last = RANK_1_BB << 56;
         free_sq = push1 | push2 | pl | pr;
         ni.pn = {pl, pr, one, two, two >> 8, last};
     } else {
-        push1 = upawns >> 8;
+        push1 = pw_push >> 8;
         one = push1 & ~occ;
         const u64 push2 = (one & (RANK_1_BB << 40)) >> 8;
         two = push2 & ~occ;
-        pl = (upawns & ~FILE_A_BB) >> 9;
-        pr = (upawns & ~FILE_H_BB) >> 7;
+        pl = (pw_cl & ~FILE_A_BB) >> 9;
+        pr = (pw_cr & ~FILE_H_BB) >> 7;
         last = RANK_1_BB;
         free_sq = push1 | push2 | pl | pr;
         ni.pn = {pl, pr, one, two, two << 8, last};
@@ -383,51 +361,34 @@ template <int Us>
         pb += 3 * (std::popcount(one & last) + std::popcount(cl & last) + std::popcount(cr & last));
     ni.pawn_base = pb;
     cnt += pb;
-
-    // Opponent's pinned pawns (rare).
-    u64 pin_sq = 0;
-    if (const u64 ppw = en[PAWN] & epinned) [[unlikely]] {
-        if constexpr (opp == WHITE) {
-            const u64 p1 = ppw << 8;
-            pin_sq = p1 | ((p1 & ~occ & (RANK_1_BB << 16)) << 8) | ((ppw & ~FILE_A_BB) << 7) | ((ppw & ~FILE_H_BB) << 9);
-        } else {
-            const u64 p1 = ppw >> 8;
-            pin_sq = p1 | ((p1 & ~occ & (RANK_1_BB << 40)) >> 8) | ((ppw & ~FILE_A_BB) >> 9) | ((ppw & ~FILE_H_BB) >> 7);
-        }
-        constexpr int fwd = (opp == WHITE) ? 8 : -8;
-        constexpr int srank = (opp == WHITE) ? 1 : 6;
-        for (u64 bb = ppw; bb; bb &= bb - 1) {
-            const int from = std::countr_zero(bb);
-            const u64 line = line_through[K][from];
-            const int to1 = from + fwd;
-            if (line & bit(to1)) {
-                if (!(occ & bit(to1))) {
-                    cnt++;
-                    if (rank_of(from) == srank && !(occ & bit(to1 + fwd))) cnt++;
-                }
-            } else {
-                const u64 caps = pawn_att[opp][from] & ours & line;
-                if (caps) cnt += (caps & last) ? 4 : 1;
-            }
-        }
-    }
     ni.count = static_cast<u64>(cnt);
 
-    // Set-wise pawn, king and knight dilations of ring (squares with >=2 attackers
-    // cannot flip state on a single non-blocking move); slider rays only when needed.
-    const u64 ring_soft = (ring_nk & ~att2) | bit(K);
-    const u64 pa = (opp == WHITE) ? (((ring_soft & ~FILE_A_BB) << 7) | ((ring_soft & ~FILE_H_BB) << 9))
-                                  : (((ring_soft & ~FILE_A_BB) >> 9) | ((ring_soft & ~FILE_H_BB) >> 7));
-    u64 kg = ring_soft | ((ring_soft & ~FILE_A_BB) >> 1) | ((ring_soft & ~FILE_H_BB) << 1);
+    // Only safe king/castling squares need full arrival masks; singly-attacked
+    // ring squares only need our pieces currently attacking them (adding another
+    // attacker cannot flip an already-attacked square, and doubly-attacked
+    // squares cannot flip on a single move).
+    const u64 ring_safe = king_safe | ck_mask | cq_mask;
+    const u64 ring_att1 = ring_nk & att1 & ~att2;
+    const u64 ring_add = ring_safe | bit(K);
+    auto pawn_to = [&](u64 s) -> u64 {
+        return (opp == WHITE) ? (((s & ~FILE_A_BB) << 7) | ((s & ~FILE_H_BB) << 9))
+                              : (((s & ~FILE_A_BB) >> 9) | ((s & ~FILE_H_BB) >> 7));
+    };
+    const u64 pa = pawn_to(ring_add) | (pawn_to(ring_att1) & my[PAWN]);
+    u64 kg = ring_add | ((ring_add & ~FILE_A_BB) >> 1) | ((ring_add & ~FILE_H_BB) << 1);
     kg |= (kg << 8) | (kg >> 8);
+    if (king_att[p.ksq[side]] & ring_att1) kg |= bit(p.ksq[side]);
     u64 kn = 0;
     if (my[KNIGHT]) {
-        const u64 l1 = (ring_soft >> 1) & ~FILE_H_BB;
-        const u64 l2 = (ring_soft >> 2) & ~(FILE_H_BB | (FILE_H_BB >> 1));
-        const u64 r1_s = (ring_soft << 1) & ~FILE_A_BB;
-        const u64 r2_s = (ring_soft << 2) & ~(FILE_A_BB | (FILE_A_BB << 1));
-        const u64 h1 = l1 | r1_s, h2 = l2 | r2_s;
-        kn = (h1 << 16) | (h1 >> 16) | (h2 << 8) | (h2 >> 8);
+        auto knight_dilate = [](u64 s) -> u64 {
+            const u64 l1 = (s >> 1) & ~FILE_H_BB;
+            const u64 l2 = (s >> 2) & ~(FILE_H_BB | (FILE_H_BB >> 1));
+            const u64 r1_s = (s << 1) & ~FILE_A_BB;
+            const u64 r2_s = (s << 2) & ~(FILE_A_BB | (FILE_A_BB << 1));
+            const u64 h1 = l1 | r1_s, h2 = l2 | r2_s;
+            return (h1 << 16) | (h1 >> 16) | (h2 << 8) | (h2 >> 8);
+        };
+        kn = knight_dilate(ring_add) | (knight_dilate(ring_att1) & my[KNIGHT]);
     }
 
     u64 blines = 0, rlines = 0;
@@ -436,14 +397,13 @@ template <int Us>
     ni.kb = 0;
     ni.kr = 0;
     ni.epinned = epinned;
-    const u64 ring_nk_live = ring_nk & ~att2;
     if (myBQ) {
         const u64 b1 = bishop_att(K, occ);
         const u64 bx = b1 & theirs;
         ni.b1 = b1;
         ni.kb = bx ? (b1 | bishop_att(K, occ ^ bx)) : b1;
-        blines = ni.kb;
-        u64 rb = ring_nk_live;
+        blines = ni.kb | bq_ring_att;
+        u64 rb = ring_safe;
         if (!my[QUEEN]) {
             constexpr u64 DARK_SQ = 0xAA55AA55AA55AA55ULL;
             if (!(my[BISHOP] & DARK_SQ)) rb &= ~DARK_SQ;
@@ -456,51 +416,43 @@ template <int Us>
         const u64 rx = r1 & theirs;
         ni.r1 = r1;
         ni.kr = rx ? (r1 | rook_att(K, occ ^ rx)) : r1;
-        rlines = ni.kr;
-        for (u64 r = ring_nk_live; r; r &= r - 1) rlines |= rook_att(std::countr_zero(r), occ);
+        rlines = ni.kr | rq_ring_att;
+        for (u64 r = ring_safe; r; r &= r - 1) rlines |= rook_att(std::countr_zero(r), occ);
     }
 
-    // Squares between one of our sliders and a ring square r it is aligned with:
-    // split into kblock (r == K: checks/pins) and rblock (r != K: king-ring only).
-    u64 kblock = 0, rblock = 0;
-    auto add_block = [&](int x, u64 rs) {
-        for (; rs; rs &= rs - 1) {
-            const int r = std::countr_zero(rs);
-            const u64 btw = between[x][r];
-            const u64 b = btw & occ_nk;
-            if (r == K) {
-                if (!b) {
-                    kblock |= btw;
-                } else if (!(b & (b - 1))) {
-                    kblock |= !(b & ours) ? btw : (b & ours);
-                } else if (std::popcount(b) == 2 && (b & ours) && (b & theirs)) {
-                    kblock |= b & ours;
-                }
-            } else {
-                if (!b) {
-                    rblock |= btw;
-                } else if (!(b & (b - 1)) && (b & ours)) {
-                    if (!(att2 & bit(r))) rblock |= b;
-                }
+    // Squares between one of our sliders and a non-king ring square it is
+    // aligned with (kblock / kblock_unpin for r == K were already computed above).
+    // Note: `!b` (blocking an existing ray) must still record `btw` even when
+    // `r` is in `att2`, because another attacker of `r` could move onto `btw`
+    // and remove both attacks at once.
+    u64 rblock = 0;
+    if (ring_nk) {
+        auto add_rblock = [&](int x, u64 rs) {
+            for (; rs; rs &= rs - 1) {
+                const int r = std::countr_zero(rs);
+                const u64 btw = between[x][r];
+                const u64 b = btw & occ_nk;
+                if (!b) rblock |= btw;
+                else if (!(b & (b - 1)) && (b & ours) && !(att2 & bit(r))) rblock |= b;
             }
+        };
+        for (u64 bb = myBQ & zone_bishop[K]; bb; bb &= bb - 1) {
+            const int x = std::countr_zero(bb);
+            if (const u64 rs = ring_nk & bishop_ray[x]) add_rblock(x, rs);
         }
-    };
-    for (u64 bb = myBQ; bb; bb &= bb - 1) {
-        const int x = std::countr_zero(bb);
-        if (const u64 rs = ring & bishop_ray[x]) add_block(x, rs);
-    }
-    for (u64 bb = myRQ; bb; bb &= bb - 1) {
-        const int x = std::countr_zero(bb);
-        if (const u64 rs = ring & rook_ray[x]) add_block(x, rs);
+        for (u64 bb = myRQ & zone_rook[K]; bb; bb &= bb - 1) {
+            const int x = std::countr_zero(bb);
+            if (const u64 rs = ring_nk & rook_ray[x]) add_rblock(x, rs);
+        }
     }
 
-    ni.pin_sq = pin_sq;
     ni.ring = ring;
     ni.ring_occ = ring_occ;
     ni.kblock = kblock;
+    ni.kblock_unpin = kblock_unpin;
     ni.rblock = rblock;
 
-    const u64 common = ring | ring_occ | kblock | rblock | pin_sq;
+    const u64 common = ring | ring_occ | kblock | kblock_unpin | rblock;
     ni.soft[PAWN] = common | pa;
     ni.soft[KNIGHT] = common | kn;
     ni.soft[BISHOP] = common | blines;
@@ -573,39 +525,37 @@ u64 perft2(Pos& p) {
 }
 
 // Node count below p, without probing or storing p itself: the caller has
-// already probed. Children are probed here, and stored on a miss.
-u64 perft_body(Pos& p, int depth) {
-    if (depth == 1) return static_cast<u64>(count_legal(p));   // bulk count: leaves are not visited
+// already probed. Children are probed in a first pass (maximizing DRAM MLP and
+// keeping L1i hot on the probe loop), then only misses are made and searched.
+template <int Us>
+u64 perft_body_t(Pos& p, int depth) {
+    constexpr int opp = Us ^ 1;
+    if (depth == 1) return static_cast<u64>(count_legal_t<Us>(p));
+    if (depth == 2) return perft2<Us>(p);
 
-    const bool hashing = htable != nullptr;           // keys are maintained only with the table
+    const bool hashing = htable != nullptr;
     std::array<Move, 256> mv;
     Undo u;
     u64 nodes = 0;
+    const int n = gen_legal(p, mv.data());
 
-    if (depth == 2) {
-        nodes = p.side == WHITE ? perft2<WHITE>(p) : perft2<BLACK>(p);
-    } else if (hashing) {
-        // Children probe the table before they are made: compute every child
-        // key with a hoisted base key, prefetch in a sliding window, then make
-        // only the misses.
-        const int n = gen_legal(p, mv.data());
+    if (hashing) {
         const int cd = depth - 1;
         std::array<u64, 256> keys;
         u64 bk = p.key ^ zob_side;
         if (p.ep != NO_EP) bk ^= zob_ep[p.ep];
-        if (p.side == WHITE) {
-            for (int i = 0; i < n; i++) keys[i] = child_key_t<WHITE>(p, mv[i], bk);
-        } else {
-            for (int i = 0; i < n; i++) keys[i] = child_key_t<BLACK>(p, mv[i], bk);
-        }
+        for (int i = 0; i < n; i++) keys[i] = child_key_t<Us>(p, mv[i], bk);
+
         constexpr int PF_DIST = 8;
         if (cd == 2) {
+            std::array<Bucket2*, 256> bks;
+            for (int i = 0; i < n; i++) bks[i] = &bucket2_for(keys[i]);
             const int pf_init = std::min(n, PF_DIST);
-            for (int i = 0; i < pf_init; i++) __builtin_prefetch(&bucket2_for(keys[i]));
+            for (int i = 0; i < pf_init; i++) __builtin_prefetch(bks[i]);
             for (int i = 0; i < n; i++) {
-                if (i + PF_DIST < n) __builtin_prefetch(&bucket2_for(keys[i + PF_DIST]));
+                if (i + PF_DIST < n) __builtin_prefetch(bks[i + PF_DIST]);
                 u64 c;
-                if (tt2_probe(keys[i], c)) {
+                if (tt2_probe_bucket(*bks[i], keys[i], c)) {
                     nodes += c;
                     continue;
                 }
@@ -618,18 +568,20 @@ u64 perft_body(Pos& p, int depth) {
 #else
                 make_move_nh(p, mv[i], u);
 #endif
-                c = p.side == WHITE ? perft2<WHITE>(p) : perft2<BLACK>(p);
-                tt2_store(keys[i], c);
+                c = perft2<opp>(p);
+                tt2_store_bucket(*bks[i], keys[i], c);
                 nodes += c;
                 unmake_move(p, mv[i], u);
             }
         } else {
+            std::array<Bucket*, 256> bks;
+            for (int i = 0; i < n; i++) bks[i] = &bucket_for(keys[i]);
             const int pf_init = std::min(n, PF_DIST);
-            for (int i = 0; i < pf_init; i++) __builtin_prefetch(&bucket_for(keys[i]));
+            for (int i = 0; i < pf_init; i++) __builtin_prefetch(bks[i]);
             for (int i = 0; i < n; i++) {
-                if (i + PF_DIST < n) __builtin_prefetch(&bucket_for(keys[i + PF_DIST]));
+                if (i + PF_DIST < n) __builtin_prefetch(bks[i + PF_DIST]);
                 u64 c;
-                if (tt_probe(keys[i], cd, c)) {
+                if (tt_probe_bucket(*bks[i], keys[i], cd, c)) {
                     nodes += c;
                     continue;
                 }
@@ -643,37 +595,30 @@ u64 perft_body(Pos& p, int depth) {
                 make_move_nh(p, mv[i], u);
                 p.key = keys[i];
 #endif
-                c = perft_body(p, cd);
-                tt_store(keys[i], cd, c);
+                c = perft_body_t<opp>(p, cd);
+                tt_store_bucket(*bks[i], keys[i], cd, c);
                 nodes += c;
                 unmake_move(p, mv[i], u);
             }
         }
+    } else if (depth == 3) {
+        for (int i = 0; i < n; i++) {
+            make_move_nh(p, mv[i], u);
+            nodes += perft2<opp>(p);
+            unmake_move(p, mv[i], u);
+        }
     } else {
-        const int n = gen_legal(p, mv.data());
-        if (depth == 3) {
-            if (p.side == WHITE) {
-                for (int i = 0; i < n; i++) {
-                    make_move_nh(p, mv[i], u);
-                    nodes += perft2<BLACK>(p);
-                    unmake_move(p, mv[i], u);
-                }
-            } else {
-                for (int i = 0; i < n; i++) {
-                    make_move_nh(p, mv[i], u);
-                    nodes += perft2<WHITE>(p);
-                    unmake_move(p, mv[i], u);
-                }
-            }
-        } else {
-            for (int i = 0; i < n; i++) {
-                make_move_nh(p, mv[i], u);
-                nodes += perft_body(p, depth - 1);
-                unmake_move(p, mv[i], u);
-            }
+        for (int i = 0; i < n; i++) {
+            make_move_nh(p, mv[i], u);
+            nodes += perft_body_t<opp>(p, depth - 1);
+            unmake_move(p, mv[i], u);
         }
     }
     return nodes;
+}
+
+u64 perft_body(Pos& p, int depth) {
+    return p.side == WHITE ? perft_body_t<WHITE>(p, depth) : perft_body_t<BLACK>(p, depth);
 }
 
 }  // namespace
@@ -739,15 +684,18 @@ std::vector<Task> build_tasks(Pos& p, int depth, int& split_ply) {
 
 struct Job {
     Pos root;
-    const std::vector<Task>& tasks;
-    int depth;
-    int split_ply;
-    std::atomic<std::size_t> next{0};   // shared work index
+    const std::vector<Task>* tasks = nullptr;
+    int depth = 0;
+    int split_ply = 2;
+    alignas(64) std::atomic<std::size_t> next{0};   // shared work index (own cache line)
+    alignas(64) std::atomic<u64> total{0};          // summed node count (own cache line)
 };
 
 // Each worker takes tasks from the shared index until none remain.
 u64 worker(Job& job) {
     Pos p = job.root;
+    const auto& tasks = *job.tasks;
+    const std::size_t ntasks = tasks.size();
     Undo u1, u2, u3;
     u64 sum = 0;
     const int rem_depth = job.depth - job.split_ply;
@@ -755,8 +703,8 @@ u64 worker(Job& job) {
     if (job.split_ply == 2) {
         for (;;) {
             const std::size_t i = job.next.fetch_add(1, std::memory_order_relaxed);
-            if (i >= job.tasks.size()) break;
-            const Task& t = job.tasks[i];
+            if (i >= ntasks) break;
+            const Task& t = tasks[i];
             make_move(p, t.m[0], u1);
             make_move(p, t.m[1], u2);
             sum += perft(p, rem_depth);
@@ -766,8 +714,8 @@ u64 worker(Job& job) {
     } else {
         for (;;) {
             const std::size_t i = job.next.fetch_add(1, std::memory_order_relaxed);
-            if (i >= job.tasks.size()) break;
-            const Task& t = job.tasks[i];
+            if (i >= ntasks) break;
+            const Task& t = tasks[i];
             make_move(p, t.m[0], u1);
             make_move(p, t.m[1], u2);
             make_move(p, t.m[2], u3);
@@ -780,6 +728,94 @@ u64 worker(Job& job) {
     return sum;
 }
 
+// Persistent worker thread pool: avoids OS thread creation/join overhead on
+// every perft_root call (notably in --bench, --suite, -F, and shallow depths).
+class ThreadPool {
+public:
+    ~ThreadPool() { shutdown(); }
+
+    void run(Job& job, std::size_t nth) {
+        if (nth <= 1) {
+            job.total.store(worker(job), std::memory_order_relaxed);
+            return;
+        }
+        const std::size_t want_workers = nth - 1;
+        ensure_workers(want_workers);
+        const std::size_t active = std::min(want_workers, threads_.size());
+        if (active == 0) {
+            job.total.store(worker(job), std::memory_order_relaxed);
+            return;
+        }
+
+        active_workers_ = active;
+        current_job_ = &job;
+        remaining_.store(active, std::memory_order_relaxed);
+        const u64 next_epoch = epoch_.load(std::memory_order_relaxed) + 1;
+        epoch_.store(next_epoch, std::memory_order_release);
+        epoch_.notify_all();
+
+        const u64 main_sum = worker(job);
+        job.total.fetch_add(main_sum, std::memory_order_relaxed);
+
+        // Wait for all active workers to finish this job.
+        for (;;) {
+            const std::size_t rem = remaining_.load(std::memory_order_acquire);
+            if (rem == 0) break;
+            remaining_.wait(rem, std::memory_order_relaxed);
+        }
+        current_job_ = nullptr;
+    }
+
+private:
+    void ensure_workers(std::size_t need) {
+        const u64 init_epoch = epoch_.load(std::memory_order_relaxed);
+        while (threads_.size() < need) {
+            const std::size_t id = threads_.size();
+            try {
+                threads_.emplace_back([this, id, init_epoch] { loop(id, init_epoch); });
+            } catch (const std::system_error&) {
+                break;
+            }
+        }
+    }
+
+    void loop(std::size_t id, u64 seen) {
+        for (;;) {
+            epoch_.wait(seen, std::memory_order_acquire);
+            seen = epoch_.load(std::memory_order_acquire);
+            if (stop_.load(std::memory_order_relaxed)) return;
+            if (id < active_workers_) {
+                Job* j = current_job_;
+                const u64 s = worker(*j);
+                j->total.fetch_add(s, std::memory_order_relaxed);
+                if (remaining_.fetch_sub(1, std::memory_order_release) == 1)
+                    remaining_.notify_one();
+            }
+        }
+    }
+
+    void shutdown() {
+        if (threads_.empty()) return;
+        stop_.store(true, std::memory_order_relaxed);
+        epoch_.fetch_add(1, std::memory_order_release);
+        epoch_.notify_all();
+        for (auto& t : threads_) t.join();
+        threads_.clear();
+    }
+
+    std::vector<std::thread> threads_;
+    Job* current_job_ = nullptr;
+    std::size_t active_workers_ = 0;
+    alignas(64) std::atomic<u64> epoch_{0};
+    alignas(64) std::atomic<std::size_t> remaining_{0};
+    std::atomic<bool> stop_{false};
+};
+
+ThreadPool& thread_pool() {
+    static ThreadPool pool;
+    return pool;
+}
+
 }  // namespace
 
 // Top-level perft: splits across g_threads when it pays off (depth >= 4).
@@ -790,24 +826,14 @@ u64 perft_root(Pos& root, int depth) {
     const std::vector<Task> tasks = build_tasks(root, depth, split_ply);
     if (tasks.empty()) return 0;
 
-    Job job{root, tasks, depth, split_ply};
+    Job job;
+    job.root = root;
+    job.tasks = &tasks;
+    job.depth = depth;
+    job.split_ply = split_ply;
     const std::size_t nth = std::min<std::size_t>(static_cast<std::size_t>(g_threads), tasks.size());
-    std::vector<u64> sums(nth, 0);
-
-    std::vector<std::thread> pool;
-    pool.reserve(nth - 1);
-    for (std::size_t i = 1; i < nth; i++) {
-        try {
-            pool.emplace_back([&job, &sums, i] { sums[i] = worker(job); });
-        } catch (const std::system_error&) {
-            break;   // no thread available: the remaining tasks are done by the others
-        }
-    }
-
-    sums[0] = worker(job);   // the calling thread works too
-    for (auto& t : pool) t.join();
-
-    return std::accumulate(sums.begin(), sums.end(), u64{0});
+    thread_pool().run(job, nth);
+    return job.total.load(std::memory_order_relaxed);
 }
 
 // ---------------------------------------------------------------------------
@@ -847,9 +873,8 @@ u64 divide(Pos& p, int depth) {
     return total;
 }
 
-double now() {
-    using clock = std::chrono::steady_clock;
-    return std::chrono::duration<double>(clock::now().time_since_epoch()).count();
-}
+#ifdef PERFT_KERNEL_NS
+}  // namespace PERFT_KERNEL_NS
+#endif
 
 }  // namespace perft
